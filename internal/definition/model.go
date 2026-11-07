@@ -33,6 +33,10 @@ type Input struct {
 	Notes        string          `json:"notes"`
 }
 
+func (in Input) BatchConfig() (contracts.BatchConfig, error) {
+	return decodeBatchConfig(in.BatchPlan)
+}
+
 func (in Input) Validate() error {
 	if len(strings.TrimSpace(in.Title)) == 0 || len(in.Title) > 200 || !utf8.ValidString(in.Title) || strings.IndexFunc(in.Title, unicode.IsControl) >= 0 ||
 		len(strings.TrimSpace(in.UpSQL)) == 0 || len(in.UpSQL) > 1048576 || !utf8.ValidString(in.UpSQL) ||

@@ -108,3 +108,16 @@ func TestBuildExecutionPlanConstrainsDirectionToActiveHistory(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildExecutionPlanPreservesBatchDefinitionJSON(t *testing.T) {
+	request := validPlanRequest()
+	request.Migration.Mode = "BATCH"
+	request.Migration.BatchPlan = []byte(`{"table_schema":"public","table_name":"items","primary_key_column":"id","scope_where":"id > 0","batch_size":100}`)
+	plan, err := BuildExecutionPlan(request, nil, contracts.ActiveHeadState{ExecutionID: "exec-1", Version: 1}, "exec-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Batch.TableSchema != "public" || plan.Batch.TableName != "items" || plan.Batch.PrimaryKeyColumn != "id" || plan.Batch.ScopeWhere != "id > 0" || plan.Batch.BatchSize != 100 {
+		t.Fatalf("batch fields did not survive planning: %+v", plan.Batch)
+	}
+}
