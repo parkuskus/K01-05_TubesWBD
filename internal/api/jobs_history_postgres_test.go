@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -19,7 +20,11 @@ import (
 	"if3110.local/db-platform/internal/platform"
 )
 
-type postgresHistoryEvidence struct{ calls int }
+type postgresHistoryEvidence struct {
+	calls     int
+	pageLimit int
+	events    []contracts.CommitHistoryEvent
+}
 
 func (*postgresHistoryEvidence) ActiveHead(context.Context, contracts.DatabaseID) (contracts.ActiveHeadState, error) {
 	return contracts.ActiveHeadState{}, nil
@@ -27,6 +32,21 @@ func (*postgresHistoryEvidence) ActiveHead(context.Context, contracts.DatabaseID
 func (e *postgresHistoryEvidence) ListCommitHistory(context.Context, contracts.DatabaseID) ([]contracts.CommitHistoryEvent, error) {
 	e.calls++
 	return []contracts.CommitHistoryEvent{}, nil
+}
+func (e *postgresHistoryEvidence) ListCommitHistoryPage(_ context.Context, _ contracts.DatabaseID, afterTime time.Time, afterRecordID string, limit int, _ bool) ([]contracts.CommitHistoryEvent, error) {
+	e.calls++
+	e.pageLimit = limit
+	page := make([]contracts.CommitHistoryEvent, 0, len(e.events))
+	for _, event := range e.events {
+		recordID := "commit:" + fmt.Sprint(event.ID)
+		if afterTime.IsZero() || event.CommittedAt.After(afterTime) || event.CommittedAt.Equal(afterTime) && recordID > afterRecordID {
+			page = append(page, event)
+		}
+	}
+	if len(page) > limit {
+		page = page[:limit]
+	}
+	return page, nil
 }
 func (*postgresHistoryEvidence) BatchProgress(context.Context, contracts.DatabaseID, contracts.ExecutionID) (contracts.BatchCheckpointState, error) {
 	return contracts.BatchCheckpointState{}, nil
@@ -84,7 +104,8 @@ func TestPostgresJobAndHistoryAPIsEnforceTargetAccess(t *testing.T) {
 	}
 
 	sessions := &testSessions{user: contracts.UserID(fmt.Sprint(userID))}
-	reader := jobs.NewPostgresJobStore(db).AsContractReader()
+	jobStore := jobs.NewPostgresJobStore(db)
+	reader := jobStore.AsContractReader()
 	authorizer := platform.NewService(db)
 	jobAPI, err := NewJobHandler(reader, authorizer, sessions)
 	if err != nil {
@@ -101,7 +122,14 @@ func TestPostgresJobAndHistoryAPIsEnforceTargetAccess(t *testing.T) {
 		}
 	}
 	evidence := &postgresHistoryEvidence{}
-	historyAPI, err := NewHistoryHandler(evidence, reader, authorizer, sessions)
+	for i := 1; i <= 51; i++ {
+		evidence.events = append(evidence.events, contracts.CommitHistoryEvent{
+			ID: int64(i), ExecutionID: contracts.ExecutionID(fmt.Sprintf("history-exec-%d", i)),
+			MigrationID: "migration", Direction: contracts.DirectionApply,
+			CommittedAt: time.Date(2026, 11, 7, 10, 0, i, 0, time.UTC),
+		})
+	}
+	historyAPI, err := NewHistoryHandler(evidence, jobStore, authorizer, sessions)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,5 +137,22 @@ func TestPostgresJobAndHistoryAPIsEnforceTargetAccess(t *testing.T) {
 	historyAPI.ServeHTTP(w, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/databases/%d/history", databaseB), nil))
 	if w.Code != http.StatusForbidden || evidence.calls != 0 {
 		t.Fatalf("unauthorized history status=%d evidence_reads=%d", w.Code, evidence.calls)
+	}
+	w = httptest.NewRecorder()
+	historyAPI.ServeHTTP(w, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/databases/%d/history", databaseA), nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("authorized history status=%d body=%s", w.Code, w.Body.String())
+	}
+	var response struct {
+		Data struct {
+			Records    []json.RawMessage `json:"records"`
+			NextCursor string            `json:"next_cursor"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Data.Records) != 50 || response.Data.NextCursor == "" || evidence.pageLimit != 51 {
+		t.Fatalf("records=%d next_cursor=%q source_limit=%d", len(response.Data.Records), response.Data.NextCursor, evidence.pageLimit)
 	}
 }

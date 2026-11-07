@@ -122,7 +122,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure job API: %w", err)
 	}
-	historyAPI, err := api.NewHistoryHandler(targetEvidence, jobStore.AsContractReader(), platformService, sessions)
+	historyAPI, err := api.NewHistoryHandler(targetEvidence, jobStore, platformService, sessions)
 	if err != nil {
 		return fmt.Errorf("configure history API: %w", err)
 	}

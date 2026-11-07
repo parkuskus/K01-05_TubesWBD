@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -45,12 +46,12 @@ type historyRecord struct {
 }
 
 type historyHandler struct {
-	evidence   contracts.CommitEvidenceReader
-	reader     contracts.JobReader
+	evidence   contracts.CommitHistoryPageReader
+	reader     contracts.DatabaseAttemptPageReader
 	authorizer contracts.Authorizer
 }
 
-func NewHistoryHandler(evidence contracts.CommitEvidenceReader, reader contracts.JobReader, authorizer contracts.Authorizer, sessions Sessions) (http.Handler, error) {
+func NewHistoryHandler(evidence contracts.CommitHistoryPageReader, reader contracts.DatabaseAttemptPageReader, authorizer contracts.Authorizer, sessions Sessions) (http.Handler, error) {
 	if evidence == nil || reader == nil || authorizer == nil || sessions == nil {
 		return nil, errors.New("history API requires evidence, reader, authorizer, and sessions")
 	}
@@ -90,12 +91,12 @@ func (h *historyHandler) serve(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "Parameter query tidak valid.")
 		return
 	}
-	hideValue, cursor := "", ""
+	hideValue, cursorToken := "", ""
 	if len(hideValues) == 1 {
 		hideValue = hideValues[0]
 	}
 	if len(cursorValues) == 1 {
-		cursor = cursorValues[0]
+		cursorToken = cursorValues[0]
 	}
 	hideRollback, err := parseHideRollback(hideValue)
 	if err != nil {
@@ -110,17 +111,25 @@ func (h *historyHandler) serve(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Layanan history sementara tidak tersedia.")
 		return
 	}
-	commits, err := h.evidence.ListCommitHistory(r.Context(), contracts.DatabaseID(databaseID))
+	var cursor historyCursor
+	if cursorToken != "" {
+		cursor, err = decodeHistoryCursor(cursorToken)
+		if err != nil {
+			WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "Cursor history tidak valid.")
+			return
+		}
+	}
+	commits, err := h.evidence.ListCommitHistoryPage(r.Context(), contracts.DatabaseID(databaseID), cursor.EventTime, cursor.RecordID, historyPageSize+1, hideRollback)
 	if err != nil {
 		WriteError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Layanan history sementara tidak tersedia.")
 		return
 	}
-	attempts, err := h.reader.ListDatabaseAttempts(r.Context(), contracts.DatabaseID(databaseID))
+	attempts, err := h.reader.ListDatabaseAttemptsPage(r.Context(), contracts.DatabaseID(databaseID), cursor.EventTime, cursor.RecordID, historyPageSize+1)
 	if err != nil {
 		WriteError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Layanan history sementara tidak tersedia.")
 		return
 	}
-	items, nextCursor, err := paginateHistory(projectHistory(commits, attempts, hideRollback), cursor)
+	items, nextCursor, err := mergeHistoryPage(projectHistory(commits, attempts, false))
 	if err != nil {
 		WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "Cursor history tidak valid.")
 		return
@@ -174,13 +183,9 @@ func projectHistory(commits []contracts.CommitHistoryEvent, attempts []contracts
 		})
 	}
 	for _, attempt := range attempts {
-		eventTime := attempt.StartedAt
-		if attempt.FinishedAt != nil {
-			eventTime = *attempt.FinishedAt
-		}
 		record := historyRecord{
 			RecordID: "attempt:" + string(attempt.AttemptID), RecordKind: historyRecordAttempt,
-			EventTime: eventTime, ExecutionID: attempt.ExecutionID, JobID: attempt.JobID,
+			EventTime: attempt.StartedAt, ExecutionID: attempt.ExecutionID, JobID: attempt.JobID,
 			AttemptNo: attempt.AttemptNo, WorkerID: attempt.WorkerID, Status: string(attempt.Status),
 			ErrorCode: safeAttemptErrorCode(attempt.ErrorCode), StartedAt: &attempt.StartedAt, FinishedAt: attempt.FinishedAt,
 		}
@@ -208,33 +213,36 @@ func safeAttemptErrorCode(code string) string {
 	return code
 }
 
-func paginateHistory(records []historyRecord, cursor string) ([]historyRecord, string, error) {
-	start := 0
-	if cursor != "" {
-		decoded, err := base64.RawURLEncoding.DecodeString(cursor)
-		if err != nil || len(decoded) == 0 {
-			return nil, "", errors.New("invalid history cursor")
-		}
-		found := false
-		for i := range records {
-			if records[i].RecordID == string(decoded) {
-				start, found = i+1, true
-				break
-			}
-		}
-		if !found {
-			return nil, "", errors.New("history cursor record not found")
-		}
+type historyCursor struct {
+	EventTime time.Time `json:"event_time"`
+	RecordID  string    `json:"record_id"`
+}
+
+func decodeHistoryCursor(encoded string) (historyCursor, error) {
+	var cursor historyCursor
+	data, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || json.Unmarshal(data, &cursor) != nil || cursor.EventTime.IsZero() || !(strings.HasPrefix(cursor.RecordID, "commit:") || strings.HasPrefix(cursor.RecordID, "attempt:")) {
+		return historyCursor{}, errors.New("invalid history cursor")
 	}
-	if start >= len(records) {
-		return []historyRecord{}, "", nil
+	return cursor, nil
+}
+
+func mergeHistoryPage(records []historyRecord) ([]historyRecord, string, error) {
+	sort.Slice(records, func(i, j int) bool {
+		if records[i].EventTime.Equal(records[j].EventTime) {
+			return records[i].RecordID < records[j].RecordID
+		}
+		return records[i].EventTime.Before(records[j].EventTime)
+	})
+	if len(records) <= historyPageSize {
+		return records, "", nil
 	}
-	end := min(start+historyPageSize, len(records))
-	page := records[start:end]
-	if end == len(records) {
-		return page, "", nil
+	page := records[:historyPageSize]
+	cursor, err := json.Marshal(historyCursor{EventTime: page[len(page)-1].EventTime, RecordID: page[len(page)-1].RecordID})
+	if err != nil {
+		return nil, "", fmt.Errorf("encode history cursor: %w", err)
 	}
-	return page, base64.RawURLEncoding.EncodeToString([]byte(page[len(page)-1].RecordID)), nil
+	return page, base64.RawURLEncoding.EncodeToString(cursor), nil
 }
 
 func parseHideRollback(value string) (bool, error) {

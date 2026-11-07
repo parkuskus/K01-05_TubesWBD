@@ -14,10 +14,11 @@ import (
 )
 
 type jobReaderFixture struct {
-	job      contracts.JobSummary
-	attempts []contracts.JobAttemptSummary
-	err      error
-	calls    []string
+	job       contracts.JobSummary
+	attempts  []contracts.JobAttemptSummary
+	err       error
+	calls     []string
+	pageLimit int
 }
 
 func (f *jobReaderFixture) GetJob(context.Context, contracts.JobID) (contracts.JobSummary, error) {
@@ -31,6 +32,21 @@ func (f *jobReaderFixture) ListJobAttempts(context.Context, contracts.JobID) ([]
 func (f *jobReaderFixture) ListDatabaseAttempts(context.Context, contracts.DatabaseID) ([]contracts.JobAttemptSummary, error) {
 	f.calls = append(f.calls, "database-attempts")
 	return f.attempts, f.err
+}
+func (f *jobReaderFixture) ListDatabaseAttemptsPage(_ context.Context, _ contracts.DatabaseID, afterTime time.Time, afterRecordID string, limit int) ([]contracts.JobAttemptSummary, error) {
+	f.calls = append(f.calls, "database-attempts-page")
+	f.pageLimit = limit
+	page := make([]contracts.JobAttemptSummary, 0, len(f.attempts))
+	for _, attempt := range f.attempts {
+		recordID := "attempt:" + string(attempt.AttemptID)
+		if afterTime.IsZero() || attempt.StartedAt.After(afterTime) || attempt.StartedAt.Equal(afterTime) && recordID > afterRecordID {
+			page = append(page, attempt)
+		}
+	}
+	if len(page) > limit {
+		page = page[:limit]
+	}
+	return page, f.err
 }
 
 type apiAccessFixture struct {

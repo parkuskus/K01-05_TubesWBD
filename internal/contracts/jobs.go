@@ -127,3 +127,8 @@ type JobReader interface {
 	ListJobAttempts(ctx context.Context, jobID JobID) ([]JobAttemptSummary, error)
 	ListDatabaseAttempts(ctx context.Context, databaseID DatabaseID) ([]JobAttemptSummary, error)
 }
+
+// DatabaseAttemptPageReader reads a bounded attempt page after a stable timeline cursor.
+type DatabaseAttemptPageReader interface {
+	ListDatabaseAttemptsPage(ctx context.Context, databaseID DatabaseID, afterTime time.Time, afterRecordID string, limit int) ([]JobAttemptSummary, error)
+}

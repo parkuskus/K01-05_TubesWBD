@@ -63,6 +63,7 @@ type PostgresJobStore struct {
 }
 
 var _ contracts.JobReader = (*PostgresJobStore)(nil)
+var _ contracts.DatabaseAttemptPageReader = (*PostgresJobStore)(nil)
 
 // NewPostgresJobStore creates a PostgresJobStore with safe defaults.
 func NewPostgresJobStore(db *sql.DB) *PostgresJobStore {
@@ -428,6 +429,41 @@ func (s *PostgresJobStore) ListDatabaseAttempts(ctx context.Context, databaseID 
 		return nil, ErrJobNotFound
 	}
 	return s.listAttempts(ctx, `SELECT a.id,a.job_id,a.execution_id,a.attempt_no,a.worker_id,a.status,a.executed_sql,COALESCE(a.error_code,''),COALESCE(a.error_message,''),a.started_at,a.finished_at FROM job_attempts a JOIN jobs j ON j.id=a.job_id WHERE j.database_id=$1 ORDER BY a.started_at,a.attempt_no,a.id`, string(databaseID))
+}
+
+func (s *PostgresJobStore) ListDatabaseAttemptsPage(ctx context.Context, databaseID contracts.DatabaseID, afterTime time.Time, afterRecordID string, limit int) ([]contracts.JobAttemptSummary, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("job store database is required")
+	}
+	if strings.TrimSpace(string(databaseID)) == "" || limit < 1 {
+		return nil, errors.New("database ID and positive page limit are required")
+	}
+	var cursorTime any
+	if !afterTime.IsZero() {
+		cursorTime = afterTime
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT a.id,a.job_id,a.execution_id,a.attempt_no,a.worker_id,a.status,a.executed_sql,COALESCE(a.error_code,''),COALESCE(a.error_message,''),a.started_at,a.finished_at FROM job_attempts a JOIN jobs j ON j.id=a.job_id WHERE j.database_id=$1 AND ($2::timestamptz IS NULL OR (a.started_at,'attempt:' || a.id) > ($2::timestamptz,$3::text)) ORDER BY a.started_at,'attempt:' || a.id LIMIT $4`, string(databaseID), cursorTime, afterRecordID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list database attempt page: %w", err)
+	}
+	defer rows.Close()
+	attempts := make([]contracts.JobAttemptSummary, 0)
+	for rows.Next() {
+		var attempt JobAttempt
+		var id, jobID, executionID, status string
+		if err := rows.Scan(&id, &jobID, &executionID, &attempt.AttemptNo, &attempt.WorkerID, &status, &attempt.ExecutedSQL, &attempt.ErrorCode, &attempt.ErrorMessage, &attempt.StartedAt, &attempt.FinishedAt); err != nil {
+			return nil, fmt.Errorf("scan database attempt page: %w", err)
+		}
+		attempt.ID = contracts.AttemptID(id)
+		attempt.JobID = contracts.JobID(jobID)
+		attempt.ExecutionID = contracts.ExecutionID(executionID)
+		attempt.Status = contracts.AttemptStatus(status)
+		attempts = append(attempts, attempt.Summary())
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read database attempt page: %w", err)
+	}
+	return attempts, nil
 }
 
 func (s *PostgresJobStore) listAttempts(ctx context.Context, query, id string) ([]contracts.JobAttemptSummary, error) {

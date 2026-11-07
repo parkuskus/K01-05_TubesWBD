@@ -53,7 +53,7 @@ func TestPostgresJobReaderScopesAndOrdersAttempts(t *testing.T) {
 	first := newJob("reader-exec-1", "reader-key-1")
 	otherDatabase := newJob("reader-exec-2", "reader-key-2")
 	started1 := time.Date(2026, 11, 7, 10, 0, 0, 0, time.UTC)
-	started2 := started1.Add(time.Minute)
+	started2 := started1
 	for _, attempt := range []struct {
 		id, jobID, executionID string
 		no                     int
@@ -79,5 +79,10 @@ func TestPostgresJobReaderScopesAndOrdersAttempts(t *testing.T) {
 	databaseAttempts, err := reader.ListDatabaseAttempts(ctx, first.DatabaseID)
 	if err != nil || len(databaseAttempts) != 2 || databaseAttempts[0].AttemptNo != 1 || databaseAttempts[1].AttemptNo != 2 {
 		t.Fatalf("ListDatabaseAttempts() = %+v, %v", databaseAttempts, err)
+	}
+	var pageReader contracts.DatabaseAttemptPageReader = NewPostgresJobStore(db)
+	page, err := pageReader.ListDatabaseAttemptsPage(ctx, first.DatabaseID, started1, "attempt:att-1", 1)
+	if err != nil || len(page) != 1 || page[0].AttemptID != "att-2" {
+		t.Fatalf("ListDatabaseAttemptsPage() = %+v, %v; want only att-2", page, err)
 	}
 }
