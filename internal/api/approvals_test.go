@@ -134,6 +134,23 @@ func TestApprovalAPIEnqueuesPlanWithIdempotencyKey(t *testing.T) {
 	}
 }
 
+func TestApprovalAPIEnqueuesOnDocumentedJobsRoute(t *testing.T) {
+	f := &approvalServiceFixture{request: approval.Request{DatabaseID: "2"}, plan: contracts.ExecutionPlan{RequestID: "11", MigrationID: "3", Direction: contracts.DirectionApply}}
+	publisher := &jobPublisherFixture{}
+	h, err := NewApprovalHandler(f, &testSessions{user: "7"}, approvalEvidenceFixture{}, publisher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", "/api/v1/operation-requests/11/jobs", strings.NewReader(`{}`))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Idempotency-Key", "enqueue-1")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 202 || !strings.Contains(w.Body.String(), `"job_id":"job-1"`) || !strings.Contains(w.Body.String(), `"status_url":"/api/v1/jobs/job-1"`) || strings.Contains(w.Body.String(), `"job":`) {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
 type approvalEvidenceFixture struct{}
 
 func (approvalEvidenceFixture) ActiveHead(context.Context, contracts.DatabaseID) (contracts.ActiveHeadState, error) {

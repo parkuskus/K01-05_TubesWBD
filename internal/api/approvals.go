@@ -171,7 +171,8 @@ func (h *approvalHandler) serve(w http.ResponseWriter, r *http.Request) {
 		}{planResponse(plan)})
 		return
 	}
-	if len(parts) == 3 && parts[0] == "operation-requests" && validID(parts[1]) && parts[2] == "enqueue" {
+	if len(parts) == 3 && parts[0] == "operation-requests" && validID(parts[1]) && (parts[2] == "enqueue" || parts[2] == "jobs") {
+		documentedRoute := parts[2] == "jobs"
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w, "POST")
 			return
@@ -206,7 +207,11 @@ func (h *approvalHandler) serve(w http.ResponseWriter, r *http.Request) {
 					h.fail(w, contracts.ErrIdempotencyConflict)
 					return
 				}
-				h.writeAcceptedJob(w, job)
+				if documentedRoute {
+					h.writeEnqueuedJob(w, requestID, job)
+				} else {
+					h.writeAcceptedJob(w, job)
+				}
 				return
 			}
 		}
@@ -221,7 +226,11 @@ func (h *approvalHandler) serve(w http.ResponseWriter, r *http.Request) {
 			h.fail(w, err)
 			return
 		}
-		h.writeAcceptedJob(w, job)
+		if documentedRoute {
+			h.writeEnqueuedJob(w, requestID, job)
+		} else {
+			h.writeAcceptedJob(w, job)
+		}
 		return
 	}
 	if len(parts) == 3 && parts[0] == "operation-requests" && validID(parts[1]) && parts[2] == "approvals" {
@@ -263,6 +272,23 @@ func (h *approvalHandler) writeAcceptedJob(w http.ResponseWriter, job contracts.
 	}{Data: struct {
 		Job contracts.JobSummary `json:"job"`
 	}{job}})
+}
+
+func (h *approvalHandler) writeEnqueuedJob(w http.ResponseWriter, requestID contracts.OperationRequestID, job contracts.JobSummary) {
+	writeJSON(w, http.StatusAccepted, struct {
+		Data struct {
+			JobID       contracts.JobID       `json:"job_id"`
+			ExecutionID contracts.ExecutionID `json:"execution_id"`
+			Status      contracts.JobStatus   `json:"status"`
+			StatusURL   string                `json:"status_url"`
+		} `json:"data"`
+		RequestID contracts.OperationRequestID `json:"request_id"`
+	}{Data: struct {
+		JobID       contracts.JobID       `json:"job_id"`
+		ExecutionID contracts.ExecutionID `json:"execution_id"`
+		Status      contracts.JobStatus   `json:"status"`
+		StatusURL   string                `json:"status_url"`
+	}{job.JobID, job.ExecutionID, job.Status, "/api/v1/jobs/" + string(job.JobID)}, RequestID: requestID})
 }
 
 func (h *approvalHandler) plan(ctx context.Context, actor contracts.UserID, requestID contracts.OperationRequestID, executionID string) (contracts.ExecutionPlan, error) {
