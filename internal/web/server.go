@@ -36,6 +36,7 @@ type Config struct {
 	SecureCookies   bool
 	API             http.Handler
 	FrontendOrigins []string
+	APIOnly         bool
 }
 
 var ErrInvalidConfig = errors.New("web server requires auth services")
@@ -53,6 +54,13 @@ func New(config Config) (http.Handler, error) {
 	mux := http.NewServeMux()
 	if config.API != nil {
 		mux.Handle("/api/", config.API)
+	}
+	if config.APIOnly {
+		protected, err := protectRoutes(config, mux)
+		if err != nil {
+			return nil, err
+		}
+		return telemetry.HTTP(protected), nil
 	}
 	handlers := authHandlers{authenticator: config.Authenticator, sessions: config.Sessions}
 	mux.HandleFunc("GET /login", handlers.loginPage)

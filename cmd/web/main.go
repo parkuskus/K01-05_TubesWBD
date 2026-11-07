@@ -20,7 +20,6 @@ import (
 	"if3110.local/db-platform/internal/definition"
 	"if3110.local/db-platform/internal/execution"
 	"if3110.local/db-platform/internal/jobs"
-	"if3110.local/db-platform/internal/migration"
 	"if3110.local/db-platform/internal/platform"
 	"if3110.local/db-platform/internal/telemetry"
 	"if3110.local/db-platform/internal/web"
@@ -81,10 +80,6 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure target commit evidence reader: %w", err)
 	}
-	migrationService, err := migration.NewService(platformService, dbManager)
-	if err != nil {
-		return fmt.Errorf("configure migration service: %w", err)
-	}
 	apiHandler, err := api.NewAuthHandler(api.AuthConfig{Authenticator: authenticator, Sessions: sessions})
 	if err != nil {
 		return fmt.Errorf("configure auth API: %w", err)
@@ -117,6 +112,10 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure approval API: %w", err)
 	}
+	executionAPI, err := api.NewExecutionHandler(jobs.NewPostgresJobStore(db), targetEvidence, platformService, sessions)
+	if err != nil {
+		return fmt.Errorf("configure execution API: %w", err)
+	}
 	apiRoutes := http.NewServeMux()
 	apiRoutes.Handle("/api/v1/users", platformAPI)
 	apiRoutes.Handle("/api/v1/users/", platformAPI)
@@ -130,6 +129,9 @@ func run() error {
 	apiRoutes.Handle("/api/v1/databases/{id}/migrations/", definitionAPI)
 	apiRoutes.Handle("/api/v1/databases/{id}/operation-requests", approvalAPI)
 	apiRoutes.Handle("/api/v1/operation-requests/", approvalAPI)
+	apiRoutes.Handle("/api/v1/jobs/", executionAPI)
+	apiRoutes.Handle("/api/v1/databases/{id}/jobs", executionAPI)
+	apiRoutes.Handle("/api/v1/databases/{id}/history", executionAPI)
 	apiRoutes.Handle("/api/", apiHandler)
 	handler, err := web.New(web.Config{
 		Authenticator:   authenticator,
@@ -137,11 +139,11 @@ func run() error {
 		Authorizer:      platformService,
 		Platform:        platformService,
 		Databases:       dbManager,
-		Migrations:      migrationService,
 		CSRFKey:         cfg.CSRFKey,
 		SecureCookies:   cfg.SecureCookies,
 		API:             apiRoutes,
 		FrontendOrigins: cfg.FrontendOrigins,
+		APIOnly:         true,
 	})
 	if err != nil {
 		return fmt.Errorf("configure web routes: %w", err)
