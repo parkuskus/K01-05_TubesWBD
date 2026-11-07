@@ -10,6 +10,8 @@ import (
 	"if3110.local/db-platform/internal/contracts"
 )
 
+const commitHistoryPageSQL = `SELECT h.id,h.execution_id,h.job_id,h.request_id,h.migration_id,h.revision_id,h.version,h.direction,h.mode,h.executed_sql,h.plan_checksum,h.actor_id,h.head_before,h.head_after,h.reverts_execution_id,h.committed_at FROM if3110_platform.migration_history_v2 h WHERE ($1::timestamptz IS NULL OR (h.committed_at,'commit:' || h.id::text) > ($1::timestamptz,$2::text)) AND (NOT $3::boolean OR NOT EXISTS (SELECT 1 FROM if3110_platform.migration_history_v2 rollback JOIN if3110_platform.migration_history_v2 original ON original.execution_id=rollback.reverts_execution_id AND original.migration_id=rollback.migration_id WHERE rollback.direction='ROLLBACK' AND rollback.reverts_execution_id <> '' AND rollback.execution_id <> original.execution_id AND (rollback.execution_id=h.execution_id OR original.execution_id=h.execution_id))) ORDER BY h.committed_at,'commit:' || h.id::text LIMIT $4`
+
 // TargetCommitEvidenceReader reads target metadata without initializing or mutating it.
 type TargetCommitEvidenceReader struct {
 	provider contracts.DatabaseProvider
@@ -81,7 +83,7 @@ func (r *TargetCommitEvidenceReader) ListCommitHistoryPage(ctx context.Context, 
 	if !afterTime.IsZero() {
 		cursorTime = afterTime
 	}
-	rows, err := pool.QueryContext(ctx, `SELECT h.id,h.execution_id,h.job_id,h.request_id,h.migration_id,h.revision_id,h.version,h.direction,h.mode,h.executed_sql,h.plan_checksum,h.actor_id,h.head_before,h.head_after,h.reverts_execution_id,h.committed_at FROM if3110_platform.migration_history_v2 h WHERE ($1::timestamptz IS NULL OR (h.committed_at,'commit:' || h.id::text) > ($1::timestamptz,$2::text)) AND (NOT $3::boolean OR NOT EXISTS (SELECT 1 FROM if3110_platform.migration_history_v2 rollback WHERE rollback.direction='ROLLBACK' AND rollback.migration_id=h.migration_id AND rollback.execution_id <> rollback.reverts_execution_id AND (rollback.execution_id=h.execution_id OR rollback.reverts_execution_id=h.execution_id))) ORDER BY h.committed_at,'commit:' || h.id::text LIMIT $4`, cursorTime, afterRecordID, hideRollback, limit)
+	rows, err := pool.QueryContext(ctx, commitHistoryPageSQL, cursorTime, afterRecordID, hideRollback, limit)
 	if err != nil {
 		if IsMissingTargetSchemaError(err) {
 			return []contracts.CommitHistoryEvent{}, nil

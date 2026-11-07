@@ -91,6 +91,10 @@ func (h *historyHandler) serve(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "Parameter query tidak valid.")
 		return
 	}
+	if len(cursorValues) == 1 && cursorValues[0] == "" {
+		WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "Cursor history tidak valid.")
+		return
+	}
 	hideValue, cursorToken := "", ""
 	if len(hideValues) == 1 {
 		hideValue = hideValues[0]
@@ -220,11 +224,24 @@ type historyCursor struct {
 
 func decodeHistoryCursor(encoded string) (historyCursor, error) {
 	var cursor historyCursor
+	if len(encoded) > 512 {
+		return historyCursor{}, errors.New("invalid history cursor")
+	}
 	data, err := base64.RawURLEncoding.DecodeString(encoded)
-	if err != nil || json.Unmarshal(data, &cursor) != nil || cursor.EventTime.IsZero() || !(strings.HasPrefix(cursor.RecordID, "commit:") || strings.HasPrefix(cursor.RecordID, "attempt:")) {
+	if err != nil || json.Unmarshal(data, &cursor) != nil || cursor.EventTime.IsZero() || !validHistoryRecordID(cursor.RecordID) {
 		return historyCursor{}, errors.New("invalid history cursor")
 	}
 	return cursor, nil
+}
+
+func validHistoryRecordID(recordID string) bool {
+	if strings.HasPrefix(recordID, "commit:") {
+		return validID(strings.TrimPrefix(recordID, "commit:"))
+	}
+	if strings.HasPrefix(recordID, "attempt:") {
+		return validOpaqueID(strings.TrimPrefix(recordID, "attempt:"))
+	}
+	return false
 }
 
 func mergeHistoryPage(records []historyRecord) ([]historyRecord, string, error) {

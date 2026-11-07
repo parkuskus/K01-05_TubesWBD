@@ -112,7 +112,7 @@ func TestMergeHistoryPageUsesStableTimestampAndRecordIDCursor(t *testing.T) {
 	when := time.Date(2026, 11, 7, 10, 0, 0, 0, time.UTC)
 	records := make([]historyRecord, historyPageSize+1)
 	for i := range records {
-		records[i] = historyRecord{RecordID: fmt.Sprintf("commit:%03d", i), EventTime: when}
+		records[i] = historyRecord{RecordID: fmt.Sprintf("attempt:%03d", i), EventTime: when}
 	}
 	page, nextCursor, err := mergeHistoryPage(append(records[:26], records[26:]...))
 	if err != nil || len(page) != historyPageSize || nextCursor == "" {
@@ -235,6 +235,24 @@ func TestHistoryAPIRejectsInvalidQueryAndEnforcesTargetAccess(t *testing.T) {
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("invalid cursor status=%d body=%s", w.Code, w.Body.String())
 	}
+	evidence := &historyEvidenceFixture{}
+	h, err = NewHistoryHandler(evidence, &jobReaderFixture{}, &apiAccessFixture{}, &testSessions{user: "7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, token := range []string{"", func() string {
+		data, _ := json.Marshal(historyCursor{EventTime: time.Now().UTC(), RecordID: "commit:\x00"})
+		return base64.RawURLEncoding.EncodeToString(data)
+	}()} {
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/databases/12/history?cursor="+url.QueryEscape(token), nil))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("unsafe cursor %q status=%d body=%s", token, w.Code, w.Body.String())
+		}
+	}
+	if evidence.calls != 0 {
+		t.Fatalf("invalid cursor triggered %d evidence reads", evidence.calls)
+	}
 }
 
 func TestProjectHistoryWithoutHideKeepsAllCommitEvidence(t *testing.T) {
@@ -268,7 +286,7 @@ func TestProjectHistoryKeepsAttemptOrderingStableAfterCompletion(t *testing.T) {
 func TestMergeHistoryPageBoundsRecordsAndRejectsMalformedCursor(t *testing.T) {
 	records := make([]historyRecord, historyPageSize+1)
 	for i := range records {
-		records[i] = historyRecord{RecordKind: historyRecordCommit, RecordID: fmt.Sprintf("commit:%03d", i), EventTime: time.Unix(int64(i), 0)}
+		records[i] = historyRecord{RecordKind: historyRecordCommit, RecordID: fmt.Sprintf("attempt:%03d", i), EventTime: time.Unix(int64(i), 0)}
 	}
 	first, cursor, err := mergeHistoryPage(records)
 	if err != nil || len(first) != historyPageSize || cursor == "" {

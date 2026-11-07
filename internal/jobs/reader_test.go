@@ -37,6 +37,10 @@ func TestPostgresJobReaderScopesAndOrdersAttempts(t *testing.T) {
 	if err := migrations.Apply(ctx, db); err != nil {
 		t.Fatal(err)
 	}
+	var timelineIndex string
+	if err := db.QueryRowContext(ctx, `SELECT to_regclass('job_attempts_timeline_idx')`).Scan(&timelineIndex); err != nil || timelineIndex == "" {
+		t.Fatalf("job attempts timeline index missing: %q, %v", timelineIndex, err)
+	}
 
 	newJob := func(executionID, key string) Job {
 		t.Helper()
@@ -62,6 +66,31 @@ func TestPostgresJobReaderScopesAndOrdersAttempts(t *testing.T) {
 		if _, err := db.ExecContext(ctx, `INSERT INTO job_attempts(id,job_id,execution_id,attempt_no,worker_id,status,started_at) VALUES($1,$2,$3,$4,'worker','FAILED',$5)`, attempt.id, attempt.jobID, attempt.executionID, attempt.no, attempt.startedAt); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := db.ExecContext(ctx, `SET enable_seqscan=off`); err != nil {
+		t.Fatal(err)
+	}
+	planRows, err := db.QueryContext(ctx, `EXPLAIN SELECT id FROM job_attempts WHERE (started_at,('attempt:' || id)) > ($1::timestamptz,$2::text) ORDER BY started_at,('attempt:' || id) LIMIT $3`, started1, "attempt:att-1", 51)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan strings.Builder
+	for planRows.Next() {
+		var line string
+		if err := planRows.Scan(&line); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(line)
+	}
+	if err := planRows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	planRows.Close()
+	if _, err := db.ExecContext(ctx, `RESET enable_seqscan`); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan.String(), "job_attempts_timeline_idx") {
+		t.Fatalf("timeline EXPLAIN did not use keyset index: %s", plan.String())
 	}
 
 	reader := NewPostgresJobStore(db).AsContractReader()

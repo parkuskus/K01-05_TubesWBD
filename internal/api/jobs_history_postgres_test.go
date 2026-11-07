@@ -26,6 +26,16 @@ type postgresHistoryEvidence struct {
 	events    []contracts.CommitHistoryEvent
 }
 
+type countedAttemptPageReader struct {
+	contracts.DatabaseAttemptPageReader
+	calls int
+}
+
+func (r *countedAttemptPageReader) ListDatabaseAttemptsPage(ctx context.Context, databaseID contracts.DatabaseID, afterTime time.Time, afterRecordID string, limit int) ([]contracts.JobAttemptSummary, error) {
+	r.calls++
+	return r.DatabaseAttemptPageReader.ListDatabaseAttemptsPage(ctx, databaseID, afterTime, afterRecordID, limit)
+}
+
 func (*postgresHistoryEvidence) ActiveHead(context.Context, contracts.DatabaseID) (contracts.ActiveHeadState, error) {
 	return contracts.ActiveHeadState{}, nil
 }
@@ -122,6 +132,7 @@ func TestPostgresJobAndHistoryAPIsEnforceTargetAccess(t *testing.T) {
 		}
 	}
 	evidence := &postgresHistoryEvidence{}
+	attemptReader := &countedAttemptPageReader{DatabaseAttemptPageReader: jobStore}
 	for i := 1; i <= 51; i++ {
 		evidence.events = append(evidence.events, contracts.CommitHistoryEvent{
 			ID: int64(i), ExecutionID: contracts.ExecutionID(fmt.Sprintf("history-exec-%d", i)),
@@ -129,14 +140,14 @@ func TestPostgresJobAndHistoryAPIsEnforceTargetAccess(t *testing.T) {
 			CommittedAt: time.Date(2026, 11, 7, 10, 0, i, 0, time.UTC),
 		})
 	}
-	historyAPI, err := NewHistoryHandler(evidence, jobStore, authorizer, sessions)
+	historyAPI, err := NewHistoryHandler(evidence, attemptReader, authorizer, sessions)
 	if err != nil {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
 	historyAPI.ServeHTTP(w, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/databases/%d/history", databaseB), nil))
-	if w.Code != http.StatusForbidden || evidence.calls != 0 {
-		t.Fatalf("unauthorized history status=%d evidence_reads=%d", w.Code, evidence.calls)
+	if w.Code != http.StatusForbidden || evidence.calls != 0 || attemptReader.calls != 0 {
+		t.Fatalf("unauthorized history status=%d evidence_reads=%d attempt_reads=%d", w.Code, evidence.calls, attemptReader.calls)
 	}
 	w = httptest.NewRecorder()
 	historyAPI.ServeHTTP(w, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/databases/%d/history", databaseA), nil))
@@ -152,7 +163,7 @@ func TestPostgresJobAndHistoryAPIsEnforceTargetAccess(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
-	if len(response.Data.Records) != 50 || response.Data.NextCursor == "" || evidence.pageLimit != 51 {
-		t.Fatalf("records=%d next_cursor=%q source_limit=%d", len(response.Data.Records), response.Data.NextCursor, evidence.pageLimit)
+	if len(response.Data.Records) != 50 || response.Data.NextCursor == "" || evidence.pageLimit != 51 || attemptReader.calls != 1 {
+		t.Fatalf("records=%d next_cursor=%q source_limit=%d attempt_reads=%d", len(response.Data.Records), response.Data.NextCursor, evidence.pageLimit, attemptReader.calls)
 	}
 }

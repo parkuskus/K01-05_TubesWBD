@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS if3110_platform.migration_history_v2 (
 CREATE INDEX IF NOT EXISTS migration_history_v2_committed_idx
     ON if3110_platform.migration_history_v2 (id DESC);
 
+CREATE INDEX IF NOT EXISTS migration_history_v2_timeline_idx
+    ON if3110_platform.migration_history_v2 (committed_at, ('commit:' || id::text));
+
 CREATE INDEX IF NOT EXISTS migration_history_v2_reverts_idx
     ON if3110_platform.migration_history_v2 (reverts_execution_id)
     WHERE reverts_execution_id <> '';
@@ -258,4 +261,3 @@ func LookupCommitProof(
 	proof.CommittedAt = proof.CommittedAt.UTC()
 	return proof, true, nil
 }
-
