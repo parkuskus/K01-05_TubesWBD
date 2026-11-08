@@ -24,6 +24,16 @@ func TestPerfBenchmarkSQLDoesNotTargetSharedPublicTable(t *testing.T) {
 	}
 }
 
+func TestResolveBenchmarkTargetDSNPrioritizesDedicatedBenchmarkDatabase(t *testing.T) {
+	t.Setenv("TARGET_TEST_DATABASE_URL", "postgres://target/target_test_a")
+	t.Setenv("TEST_TARGET_DATABASE_URL", "postgres://target/test_target")
+	t.Setenv("BENCHMARK_DATABASE_URL", "postgres://benchmark/target_test")
+
+	if got := resolveBenchmarkTargetDSN(); got != "postgres://benchmark/target_test" {
+		t.Fatalf("resolveBenchmarkTargetDSN() = %q, want dedicated benchmark database", got)
+	}
+}
+
 func newPerfBenchmarkSchema() (string, error) {
 	var suffix [8]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
@@ -62,9 +72,9 @@ type BenchmarkRunMetrics struct {
 
 func resolveBenchmarkTargetDSN() string {
 	for _, key := range []string{
+		"BENCHMARK_DATABASE_URL",
 		"TARGET_TEST_DATABASE_URL",
 		"TEST_TARGET_DATABASE_URL",
-		"BENCHMARK_DATABASE_URL",
 	} {
 		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 			return v
