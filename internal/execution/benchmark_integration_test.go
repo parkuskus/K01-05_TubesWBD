@@ -2,7 +2,9 @@ package execution
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -11,14 +13,36 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"if3110.local/db-platform/internal/contracts"
 )
 
-const (
-	perfBenchmarkUpSQL = "UPDATE public.bench_orders SET amount_cents = amount_cents + 100, loyalty_tier = 'GOLD', updated_flag = TRUE WHERE status = 'SETTLED';"
-	perfBenchmarkDown  = "UPDATE public.bench_orders SET amount_cents = amount_cents - 100, loyalty_tier = 'STANDARD', updated_flag = FALSE WHERE status = 'SETTLED';"
-)
+func TestPerfBenchmarkSQLDoesNotTargetSharedPublicTable(t *testing.T) {
+	if got := benchmarkUpSQL("perf_fixture"); !strings.Contains(got, `"perf_fixture"."bench_orders"`) {
+		t.Fatalf("benchmark SQL is not scoped to its schema: %s", got)
+	}
+}
+
+func newPerfBenchmarkSchema() (string, error) {
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return "", err
+	}
+	return "perf_bench_" + hex.EncodeToString(suffix[:]), nil
+}
+
+func benchmarkTable(schema string) string {
+	return pgx.Identifier{schema, "bench_orders"}.Sanitize()
+}
+
+func benchmarkUpSQL(schema string) string {
+	return "UPDATE " + benchmarkTable(schema) + " SET amount_cents = amount_cents + 100, loyalty_tier = 'GOLD', updated_flag = TRUE WHERE status = 'SETTLED';"
+}
+
+func benchmarkDownSQL(schema string) string {
+	return "UPDATE " + benchmarkTable(schema) + " SET amount_cents = amount_cents - 100, loyalty_tier = 'STANDARD', updated_flag = FALSE WHERE status = 'SETTLED';"
+}
 
 // BenchmarkRunMetrics captures the timing, row counts, batch counts, and peak
 // worker memory metrics required by PERF-01.
@@ -49,25 +73,27 @@ func resolveBenchmarkTargetDSN() string {
 	return ""
 }
 
-func seedBenchmarkOrders(ctx context.Context, db *sql.DB, totalRows int64) error {
-	const ddl = `
-		DROP TABLE IF EXISTS public.bench_orders;
+func seedBenchmarkOrders(ctx context.Context, db *sql.DB, schema string, totalRows int64) error {
+	table := benchmarkTable(schema)
+	statusIndex := pgx.Identifier{"bench_orders_status_id_idx"}.Sanitize()
+	tierIndex := pgx.Identifier{"bench_orders_loyalty_tier_idx"}.Sanitize()
+	ddl := fmt.Sprintf(`
+		DROP TABLE IF EXISTS %s;
 
-		CREATE TABLE public.bench_orders (
+		CREATE TABLE %s (
 			id BIGINT PRIMARY KEY,
 			customer_code TEXT NOT NULL,
 			amount_cents BIGINT NOT NULL,
 			status TEXT NOT NULL,
 			loyalty_tier TEXT NOT NULL DEFAULT 'STANDARD',
 			updated_flag BOOLEAN NOT NULL DEFAULT FALSE
-		);
-	`
+		);`, table, table)
 	if _, err := db.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("recreate bench_orders: %w", err)
 	}
 
-	const insertSQL = `
-		INSERT INTO public.bench_orders (
+	insertSQL := fmt.Sprintf(`
+		INSERT INTO %s (
 			id,
 			customer_code,
 			amount_cents,
@@ -77,52 +103,44 @@ func seedBenchmarkOrders(ctx context.Context, db *sql.DB, totalRows int64) error
 		)
 		SELECT
 			gs AS id,
-			'CUST-' || lpad(((gs % 100000) + 1)::text, 6, '0') AS customer_code,
-			((gs * 37) % 500000) + 1000 AS amount_cents,
+			'CUST-' || lpad(((gs %% 100000) + 1)::text, 6, '0') AS customer_code,
+			((gs * 37) %% 500000) + 1000 AS amount_cents,
 			CASE
-				WHEN gs % 10 = 0 THEN 'CANCELLED'
+				WHEN gs %% 10 = 0 THEN 'CANCELLED'
 				ELSE 'SETTLED'
 			END AS status,
 			'STANDARD' AS loyalty_tier,
 			FALSE AS updated_flag
 		FROM generate_series(1, $1::bigint) AS gs
-	`
+	`, table)
 	if _, err := db.ExecContext(ctx, insertSQL, totalRows); err != nil {
 		return fmt.Errorf("seed bench_orders (%d rows): %w", totalRows, err)
 	}
 
-	const indexSQL = `
-		CREATE INDEX bench_orders_status_id_idx
-			ON public.bench_orders (status, id);
+	indexSQL := fmt.Sprintf(`
+		CREATE INDEX %s
+			ON %s (status, id);
 
-		CREATE INDEX bench_orders_loyalty_tier_idx
-			ON public.bench_orders (loyalty_tier, customer_code);
-	`
+		CREATE INDEX %s
+			ON %s (loyalty_tier, customer_code);
+	`, statusIndex, table, tierIndex, table)
 	if _, err := db.ExecContext(ctx, indexSQL); err != nil {
 		return fmt.Errorf("index bench_orders: %w", err)
 	}
 
-	if _, err := db.ExecContext(ctx, `VACUUM ANALYZE public.bench_orders`); err != nil {
+	if _, err := db.ExecContext(ctx, `VACUUM ANALYZE `+table); err != nil {
 		return fmt.Errorf("vacuum analyze bench_orders: %w", err)
 	}
 	return nil
 }
 
-func resetBenchmarkTargetMetadata(ctx context.Context, db *sql.DB) error {
-	const resetMetaSQL = `
-		DROP SCHEMA IF EXISTS if3110_platform CASCADE;
-	`
-	_, err := db.ExecContext(ctx, resetMetaSQL)
-	return err
-}
-
-func queryBenchmarkFinalChecksum(ctx context.Context, db *sql.DB) (updatedRows int64, totalCents int64, err error) {
-	const q = `
+func queryBenchmarkFinalChecksum(ctx context.Context, db *sql.DB, schema string) (updatedRows int64, totalCents int64, err error) {
+	q := fmt.Sprintf(`
 		SELECT
 			COUNT(*) FILTER (WHERE updated_flag = TRUE AND loyalty_tier = 'GOLD'),
 			COALESCE(SUM(amount_cents), 0)
-		FROM public.bench_orders
-	`
+		FROM %s
+	`, benchmarkTable(schema))
 	if err := db.QueryRowContext(ctx, q).Scan(&updatedRows, &totalCents); err != nil {
 		return 0, 0, err
 	}
@@ -138,10 +156,11 @@ func sampleMemoryBytes() (heapAlloc uint64, sysBytes uint64) {
 func runSingleUnbatchedBaseline(
 	ctx context.Context,
 	db *sql.DB,
+	schema string,
 	label string,
 	totalRows int64,
 ) (BenchmarkRunMetrics, error) {
-	if err := seedBenchmarkOrders(ctx, db, totalRows); err != nil {
+	if err := seedBenchmarkOrders(ctx, db, schema, totalRows); err != nil {
 		return BenchmarkRunMetrics{}, err
 	}
 
@@ -156,7 +175,7 @@ func runSingleUnbatchedBaseline(
 
 	totalStart := time.Now()
 	stmtStart := time.Now()
-	res, err := tx.ExecContext(ctx, perfBenchmarkUpSQL)
+	res, err := tx.ExecContext(ctx, benchmarkUpSQL(schema))
 	if err != nil {
 		return BenchmarkRunMetrics{}, err
 	}
@@ -178,7 +197,7 @@ func runSingleUnbatchedBaseline(
 		peakSys = sysBefore
 	}
 
-	_, checksumCents, err := queryBenchmarkFinalChecksum(ctx, db)
+	_, checksumCents, err := queryBenchmarkFinalChecksum(ctx, db, schema)
 	if err != nil {
 		return BenchmarkRunMetrics{}, err
 	}
@@ -299,15 +318,54 @@ func TestPerf01BatchVsSingleUpdateBenchmarkIntegration(t *testing.T) {
 		t.Skip("skipping >1s dataset benchmark in -short mode")
 	}
 
-	db, err := sql.Open("pgx", dsn)
+	config, err := pgx.ParseConfig(dsn)
 	if err != nil {
-		t.Fatalf("open benchmark db: %v", err)
+		t.Fatal("invalid benchmark test database configuration")
 	}
+	adminDB := stdlib.OpenDB(*config)
+	var metadataSchemaExists bool
+	if err := adminDB.QueryRowContext(context.Background(), `
+		SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'if3110_platform')
+	`).Scan(&metadataSchemaExists); err != nil {
+		_ = adminDB.Close()
+		t.Fatal("check benchmark metadata isolation")
+	}
+	if metadataSchemaExists {
+		_ = adminDB.Close()
+		t.Fatal("benchmark database already has if3110_platform metadata; refusing to touch existing metadata")
+	}
+	schema, err := newPerfBenchmarkSchema()
+	if err != nil {
+		_ = adminDB.Close()
+		t.Fatal("generate isolated benchmark schema")
+	}
+	quotedSchema := pgx.Identifier{schema}.Sanitize()
+	if _, err := adminDB.ExecContext(context.Background(), "CREATE SCHEMA "+quotedSchema); err != nil {
+		_ = adminDB.Close()
+		t.Fatal("create isolated benchmark schema")
+	}
+	if _, err := adminDB.ExecContext(context.Background(), `CREATE SCHEMA if3110_platform`); err != nil {
+		_, _ = adminDB.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS "+quotedSchema+" CASCADE")
+		_ = adminDB.Close()
+		t.Fatal("create benchmark-owned metadata schema")
+	}
+	scopedConfig := config.Copy()
+	if scopedConfig.RuntimeParams == nil {
+		scopedConfig.RuntimeParams = make(map[string]string)
+	}
+	scopedConfig.RuntimeParams["search_path"] = schema
+	db := stdlib.OpenDB(*scopedConfig)
 	t.Cleanup(func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		_, _ = db.ExecContext(cleanupCtx, `DROP SCHEMA IF EXISTS if3110_platform CASCADE; DROP TABLE IF EXISTS public.bench_orders CASCADE;`)
 		_ = db.Close()
+		if _, err := adminDB.ExecContext(cleanupCtx, "DROP SCHEMA IF EXISTS "+quotedSchema+" CASCADE"); err != nil {
+			t.Errorf("drop isolated benchmark schema: %v", err)
+		}
+		if _, err := adminDB.ExecContext(cleanupCtx, `DROP SCHEMA IF EXISTS if3110_platform CASCADE`); err != nil {
+			t.Errorf("drop benchmark-owned metadata schema: %v", err)
+		}
+		_ = adminDB.Close()
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
@@ -323,7 +381,7 @@ func TestPerf01BatchVsSingleUpdateBenchmarkIntegration(t *testing.T) {
 		batchSize = 25_000
 		const minSingleUpdateDuration = 1050 * time.Millisecond
 		for attempt := 0; attempt < 4; attempt++ {
-			probe, err := runSingleUnbatchedBaseline(ctx, db, "Calibration-Probe", totalRows)
+			probe, err := runSingleUnbatchedBaseline(ctx, db, schema, "Calibration-Probe", totalRows)
 			if err != nil {
 				t.Fatalf("calibration probe failed: %v", err)
 			}
@@ -342,7 +400,7 @@ func TestPerf01BatchVsSingleUpdateBenchmarkIntegration(t *testing.T) {
 	// 1. Run 3x Single UPDATE Baselines from identical initial states.
 	var baselines [3]BenchmarkRunMetrics
 	for i := 0; i < 3; i++ {
-		m, err := runSingleUnbatchedBaseline(ctx, db, fmt.Sprintf("Baseline-%d (Unbatched)", i+1), totalRows)
+		m, err := runSingleUnbatchedBaseline(ctx, db, schema, fmt.Sprintf("Baseline-%d (Unbatched)", i+1), totalRows)
 		if err != nil {
 			t.Fatalf("baseline %d failed: %v", i+1, err)
 		}
@@ -358,11 +416,8 @@ func TestPerf01BatchVsSingleUpdateBenchmarkIntegration(t *testing.T) {
 	}
 
 	// 2. Run Mode Batch on the exact same initial dataset state.
-	if err := seedBenchmarkOrders(ctx, db, totalRows); err != nil {
+	if err := seedBenchmarkOrders(ctx, db, schema, totalRows); err != nil {
 		t.Fatalf("seed for batch run: %v", err)
-	}
-	if err := resetBenchmarkTargetMetadata(ctx, db); err != nil {
-		t.Fatalf("reset metadata for batch run: %v", err)
 	}
 
 	connBatch, err := db.Conn(ctx)
@@ -387,10 +442,10 @@ func TestPerf01BatchVsSingleUpdateBenchmarkIntegration(t *testing.T) {
 		TargetConnectionRevision: 1,
 		ExpectedActiveHead:       "",
 		PolicyVersion:            1,
-		UpSQL:                    perfBenchmarkUpSQL,
-		DownSQL:                  perfBenchmarkDown,
+		UpSQL:                    benchmarkUpSQL(schema),
+		DownSQL:                  benchmarkDownSQL(schema),
 		Batch: contracts.BatchConfig{
-			TableSchema:      "public",
+			TableSchema:      schema,
 			TableName:        "bench_orders",
 			PrimaryKeyColumn: "id",
 			ScopeWhere:       "status = 'SETTLED'",
@@ -414,7 +469,7 @@ func TestPerf01BatchVsSingleUpdateBenchmarkIntegration(t *testing.T) {
 	peakHeap = maxUint64(heapBefore, heapAfter)
 	peakSys = maxUint64(sysBefore, sysAfter)
 
-	batchUpdatedRows, batchChecksumCents, err := queryBenchmarkFinalChecksum(ctx, db)
+	batchUpdatedRows, batchChecksumCents, err := queryBenchmarkFinalChecksum(ctx, db, schema)
 	if err != nil {
 		t.Fatalf("checksum after batch run: %v", err)
 	}
@@ -438,25 +493,28 @@ func TestPerf01BatchVsSingleUpdateBenchmarkIntegration(t *testing.T) {
 	)
 
 	// 3. Run Batch Halt at Batch 5 (PARTIAL after 4 batches) + RESUME to completion.
-	if err := seedBenchmarkOrders(ctx, db, totalRows); err != nil {
+	if err := seedBenchmarkOrders(ctx, db, schema, totalRows); err != nil {
 		t.Fatalf("seed for fail+resume run: %v", err)
-	}
-	if err := resetBenchmarkTargetMetadata(ctx, db); err != nil {
-		t.Fatalf("reset metadata for fail+resume run: %v", err)
 	}
 
 	gates := newMemoryGateStore()
 	pauseExec := NewBatchExecutor(gates, nil).WithPauseChecker(func(_ context.Context, _ contracts.JobID, nextBatchNo int) bool {
 		return nextBatchNo == 5
 	})
-	resHalt, err := pauseExec.Execute(ctx, buildExecutionEnv(connBatch, batchPlan, "job-perf-halt", "att-perf-halt"))
+	partialPlan := batchPlan
+	partialPlan.ExecutionID = "exec-perf-halt"
+	partialPlan.MigrationID = "mig-perf-halt"
+	partialPlan.Version = 2
+	partialPlan.ExpectedActiveHead = batchPlan.ExecutionID
+	partialPlan.PlanChecksum = partialPlan.ComputeChecksum()
+	resHalt, err := pauseExec.Execute(ctx, buildExecutionEnv(connBatch, partialPlan, "job-perf-halt", "att-perf-halt"))
 	if err != nil || resHalt.JobStatus != contracts.JobStatusPartial || resHalt.CommittedBatches != 4 {
 		t.Fatalf("expected PARTIAL after 4 committed batches, got res=%+v err=%v", resHalt, err)
 	}
 
-	resumePlan := batchPlan
+	resumePlan := partialPlan
 	resumePlan.Direction = contracts.DirectionResume
-	resumePlan.OriginExecutionID = batchPlan.ExecutionID
+	resumePlan.OriginExecutionID = partialPlan.ExecutionID
 	resumePlan.ExecutionID = "exec-perf-batch-resume"
 	resumePlan.PlanChecksum = resumePlan.ComputeChecksum()
 
@@ -466,7 +524,7 @@ func TestPerf01BatchVsSingleUpdateBenchmarkIntegration(t *testing.T) {
 		t.Fatalf("expected SUCCESS on RESUME, got res=%+v err=%v", resResume, err)
 	}
 
-	resumedUpdatedRows, resumedChecksumCents, err := queryBenchmarkFinalChecksum(ctx, db)
+	resumedUpdatedRows, resumedChecksumCents, err := queryBenchmarkFinalChecksum(ctx, db, schema)
 	if err != nil {
 		t.Fatalf("checksum after fail+resume run: %v", err)
 	}
