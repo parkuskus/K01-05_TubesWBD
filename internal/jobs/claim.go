@@ -672,12 +672,14 @@ func selectCandidateJobForClaim(
 
 func scanJobAttempt(scanner rowScanner) (JobAttempt, error) {
 	var (
-		attempt     JobAttempt
-		id          string
-		jobID       string
-		executionID string
-		status      string
-		finishedAt  sql.NullTime
+		attempt      JobAttempt
+		id           string
+		jobID        string
+		executionID  string
+		status       string
+		errorCode    sql.NullString
+		errorMessage sql.NullString
+		finishedAt   sql.NullTime
 	)
 	err := scanner.Scan(
 		&id,
@@ -687,8 +689,8 @@ func scanJobAttempt(scanner rowScanner) (JobAttempt, error) {
 		&attempt.WorkerID,
 		&status,
 		&attempt.ExecutedSQL,
-		&attempt.ErrorCode,
-		&attempt.ErrorMessage,
+		&errorCode,
+		&errorMessage,
 		&attempt.StartedAt,
 		&finishedAt,
 	)
@@ -699,6 +701,8 @@ func scanJobAttempt(scanner rowScanner) (JobAttempt, error) {
 	attempt.JobID = contracts.JobID(jobID)
 	attempt.ExecutionID = contracts.ExecutionID(executionID)
 	attempt.Status = contracts.AttemptStatus(status)
+	attempt.ErrorCode = errorCode.String
+	attempt.ErrorMessage = errorMessage.String
 	attempt.StartedAt = attempt.StartedAt.UTC()
 	if finishedAt.Valid {
 		t := finishedAt.Time.UTC()
@@ -706,4 +710,3 @@ func scanJobAttempt(scanner rowScanner) (JobAttempt, error) {
 	}
 	return attempt, nil
 }
-

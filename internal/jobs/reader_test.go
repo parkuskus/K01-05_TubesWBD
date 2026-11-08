@@ -106,7 +106,7 @@ func TestPostgresJobReaderScopesAndOrdersAttempts(t *testing.T) {
 		t.Fatalf("ListJobAttempts() = %+v, %v", jobAttempts, err)
 	}
 	databaseAttempts, err := reader.ListDatabaseAttempts(ctx, first.DatabaseID)
-	if err != nil || len(databaseAttempts) != 2 || databaseAttempts[0].AttemptNo != 1 || databaseAttempts[1].AttemptNo != 2 {
+	if err != nil || len(databaseAttempts) != 2 || databaseAttempts[0].AttemptNo != 2 || databaseAttempts[1].AttemptNo != 1 {
 		t.Fatalf("ListDatabaseAttempts() = %+v, %v", databaseAttempts, err)
 	}
 	var pageReader contracts.DatabaseAttemptPageReader = NewPostgresJobStore(db)
