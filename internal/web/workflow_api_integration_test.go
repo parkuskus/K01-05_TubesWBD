@@ -1,0 +1,298 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"if3110.local/db-platform/db/migrations"
+	"if3110.local/db-platform/internal/api"
+	"if3110.local/db-platform/internal/approval"
+	"if3110.local/db-platform/internal/auth"
+	"if3110.local/db-platform/internal/contracts"
+	"if3110.local/db-platform/internal/database"
+	"if3110.local/db-platform/internal/definition"
+	"if3110.local/db-platform/internal/execution"
+	"if3110.local/db-platform/internal/jobs"
+	"if3110.local/db-platform/internal/platform"
+)
+
+func TestPostgresMigrationWorkflowAPI(t *testing.T) {
+	ctx := context.Background()
+	db, _, _ := isolatedPostgresDB(t, "PLATFORM_TEST_DATABASE_URL")
+	target, targetConfig, schema := isolatedPostgresDB(t, "TARGET_TEST_DATABASE_URL")
+	var initialized bool
+	if err := target.QueryRowContext(ctx, `SELECT to_regnamespace('if3110_platform') IS NOT NULL`).Scan(&initialized); err != nil {
+		t.Fatal(err)
+	}
+	if initialized {
+		t.Skip("use a fresh disposable target without if3110_platform metadata")
+	}
+	t.Cleanup(func() { _, _ = target.ExecContext(ctx, `DROP SCHEMA IF EXISTS if3110_platform CASCADE`) })
+	if err := migrations.Apply(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	login := auth.NewAuthenticator(db)
+	if err := login.EnsureInitialAdmin(ctx, "Editor", "stage7-password"); err != nil {
+		t.Fatal(err)
+	}
+	admin, err := login.Authenticate(ctx, "Editor", "stage7-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := platform.NewService(db)
+	viewerID, err := p.CreateUser(ctx, admin, "Viewer", "stage7-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := auth.NewSessionManager(db, auth.SessionConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := database.NewManager(db, p, bytes.Repeat([]byte{3}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	password := targetConfig.Password
+	if password == "" {
+		password = "disposable-trust-password"
+	}
+	connection, err := manager.Create(ctx, admin, database.ConnectionInput{Name: "Workflow target", Host: targetConfig.Host, Port: int(targetConfig.Port), Database: targetConfig.Database, Username: targetConfig.User, Password: &password, SSLMode: "disable"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups := make(map[contracts.UserID]contracts.GroupID)
+	for _, item := range []struct {
+		actor contracts.UserID
+		name  string
+		level contracts.AccessLevel
+	}{{admin, "Editors", contracts.AccessViewEdit}, {viewerID, "Viewers", contracts.AccessViewOnly}} {
+		group, err := p.CreateGroup(ctx, admin, item.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.SetMembership(ctx, admin, item.actor, group, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.SetGroupLeader(ctx, admin, group, item.actor); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.SetGrant(ctx, admin, group, connection.ID, item.level); err != nil {
+			t.Fatal(err)
+		}
+		groups[item.actor] = group
+	}
+	definitions, err := definition.NewService(db, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approvals, err := approval.NewService(db, p, definitions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := jobs.NewPostgresJobStore(db)
+	evidence := execution.NewTargetEvidenceReader(manager)
+	mustHandler := func(handler http.Handler, err error) http.Handler {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return handler
+	}
+	authAPI := mustHandler(api.NewAuthHandler(api.AuthConfig{Authenticator: login, Sessions: sessions}))
+	definitionAPI := mustHandler(api.NewDefinitionHandler(definitions, sessions))
+	approvalAPI := mustHandler(api.NewApprovalHandler(approvals, sessions, evidence, store.AsContractPublisher()))
+	executionAPI := mustHandler(api.NewExecutionHandler(store, evidence, p, sessions))
+	routes := http.NewServeMux()
+	routes.Handle("/api/v1/databases/{id}/migrations", definitionAPI)
+	routes.Handle("/api/v1/databases/{id}/migrations/", definitionAPI)
+	routes.Handle("/api/v1/databases/{id}/operation-requests", approvalAPI)
+	routes.Handle("/api/v1/operation-requests/", approvalAPI)
+	routes.Handle("/api/v1/databases/{id}/jobs", executionAPI)
+	routes.Handle("/api/v1/databases/{id}/history", executionAPI)
+	routes.Handle("/api/v1/jobs/", executionAPI)
+	routes.Handle("/api/", authAPI)
+	handler, err := New(Config{Authenticator: login, Sessions: sessions, API: routes, APIOnly: true, CSRFKey: bytes.Repeat([]byte{1}, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clients := map[contracts.UserID]*testClient{admin: newTestClient(t, handler), viewerID: newTestClient(t, handler)}
+	tokens := make(map[contracts.UserID]string)
+	for actor, client := range clients {
+		var body struct {
+			Data struct {
+				Token string `json:"csrf_token"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(client.get("/api/v1/csrf").Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		tokens[actor] = body.Data.Token
+	}
+	request := func(actor contracts.UserID, method, path string, body any, key string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		payload, _ := json.Marshal(body)
+		r := httptest.NewRequest(method, "http://example.com"+path, bytes.NewReader(payload))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-CSRF-Token", tokens[actor])
+		r.Header.Set("Idempotency-Key", key)
+		for _, cookie := range clients[actor].cookies {
+			r.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		clients[actor].saveCookies(w.Result())
+		if w.Code != want {
+			t.Fatalf("%s %s: status %d, want %d: %s", method, path, w.Code, want, w.Body.String())
+		}
+		return w
+	}
+	for actor, username := range map[contracts.UserID]string{admin: "Editor", viewerID: "Viewer"} {
+		request(actor, "POST", "/api/v1/auth/login", map[string]string{"username": username, "password": "stage7-password"}, "", 200)
+	}
+	gates := execution.NewPostgresGateStore(db)
+	pauseBatch := false
+	batchExecutor := execution.NewBatchExecutor(gates, store).WithPauseChecker(func(_ context.Context, _ contracts.JobID, next int) bool { return pauseBatch && next > 1 })
+	worker, err := execution.NewWorker(execution.WorkerConfig{WorkerID: "stage7", Queue: store, ConnProvider: manager, HeadReader: execution.TargetHeadReader{}, Revalidator: approvals, Executor: execution.NewRecoveryExecutor(execution.NewModeDispatchExecutor(execution.NewOrdinaryExecutor(), batchExecutor), gates)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/v1/databases/" + string(connection.ID)
+	create := func(title, up, down string) definition.Definition {
+		t.Helper()
+		w := request(admin, "POST", base+"/migrations", definition.Input{Title: title, UpSQL: up, DownSQL: down, Mode: "NORMAL", BatchPlan: json.RawMessage(`{}`)}, "", 201)
+		var body struct {
+			Data struct {
+				Migration definition.Definition `json:"migration"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		request(admin, "POST", base+"/migrations/"+body.Data.Migration.ID+"/validate", struct{}{}, "", 200)
+		return body.Data.Migration
+	}
+	run := func(m definition.Definition, direction contracts.OperationDirection, head, origin contracts.ExecutionID, want contracts.JobStatus) contracts.JobSummary {
+		t.Helper()
+		w := request(admin, "POST", base+"/operation-requests", map[string]any{"migration_id": m.ID, "revision": m.Revision, "direction": direction, "expected_head": head, "origin_execution_id": origin}, "", 201)
+		var body struct {
+			Data struct {
+				Request approval.Request `json:"request"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		operation := body.Data.Request
+		path := "/api/v1/operation-requests/" + string(operation.ID)
+		request(admin, "POST", path+"/enqueue", struct{}{}, "before-approval", 409)
+		for _, actor := range []contracts.UserID{admin, viewerID} {
+			request(actor, "POST", path+"/approvals", map[string]any{"migration_revision": operation.Revision, "review_round": operation.Round, "group_id": groups[actor], "checksum": operation.Checksum}, "", 200)
+		}
+		request(viewerID, "POST", path+"/enqueue", struct{}{}, "viewer-forbidden", 403)
+		w = request(admin, "POST", path+"/enqueue", struct{}{}, "stage7-"+string(operation.ID), 202)
+		var queued struct {
+			Data struct {
+				Job contracts.JobSummary `json:"job"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &queued); err != nil {
+			t.Fatal(err)
+		}
+		duplicate := request(admin, "POST", path+"/enqueue", struct{}{}, "stage7-"+string(operation.ID), 202)
+		if !strings.Contains(duplicate.Body.String(), string(queued.Data.Job.JobID)) {
+			t.Fatal("enqueue was not idempotent")
+		}
+		if processed, err := worker.ProcessOnce(ctx, "stage7"); err != nil || !processed {
+			t.Fatalf("worker: %t %v", processed, err)
+		}
+		w = request(admin, "GET", "/api/v1/jobs/"+string(queued.Data.Job.JobID), nil, "", 200)
+		if err := json.Unmarshal(w.Body.Bytes(), &queued); err != nil || queued.Data.Job.Status != want {
+			t.Fatalf("job: %s", w.Body.String())
+		}
+		request(viewerID, "GET", "/api/v1/jobs/"+string(queued.Data.Job.JobID)+"/attempts", nil, "", 200)
+		return queued.Data.Job
+	}
+	table := pgx.Identifier{schema, "stage7_items"}.Sanitize()
+	a := create("A", "CREATE TABLE "+table+" (id bigint PRIMARY KEY);", "DROP TABLE "+table+";")
+	e1 := run(a, contracts.DirectionApply, "", "", contracts.JobStatusSuccess)
+	b := create("B", "ALTER TABLE "+table+" ADD COLUMN label text;", "ALTER TABLE "+table+" DROP COLUMN label;")
+	e2 := run(b, contracts.DirectionApply, e1.ExecutionID, "", contracts.JobStatusSuccess)
+	run(b, contracts.DirectionRollback, e2.ExecutionID, "", contracts.JobStatusSuccess)
+	e4 := run(b, contracts.DirectionForward, e1.ExecutionID, e2.ExecutionID, contracts.JobStatusSuccess)
+	c := create("C", "ALTER TABLE "+table+" ADD COLUMN active boolean;", "ALTER TABLE "+table+" DROP COLUMN active;")
+	e5 := run(c, contracts.DirectionApply, e4.ExecutionID, "", contracts.JobStatusSuccess)
+	for _, hide := range []bool{false, true} {
+		w := request(viewerID, "GET", fmt.Sprintf("%s/history?hide_rollback=%t", base, hide), nil, "", 200)
+		var history struct {
+			Data struct {
+				Events []struct {
+					ExecutionID contracts.ExecutionID `json:"execution_id"`
+				} `json:"events"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &history); err != nil {
+			t.Fatal(err)
+		}
+		want := 5
+		if hide {
+			want = 3
+		}
+		if len(history.Data.Events) != want {
+			t.Fatal(w.Body.String())
+		}
+		if hide && (history.Data.Events[0].ExecutionID != e1.ExecutionID || history.Data.Events[1].ExecutionID != e4.ExecutionID || history.Data.Events[2].ExecutionID != e5.ExecutionID) {
+			t.Fatal("Hide rollback did not preserve exactly E1/E4/E5")
+		}
+	}
+	if _, err := target.ExecContext(ctx, "INSERT INTO "+table+" (id, active) SELECT generate_series(1, 5), false"); err != nil {
+		t.Fatal(err)
+	}
+	batchInput := definition.Input{Title: "Batch", UpSQL: "UPDATE " + table + " SET active=true;", DownSQL: "UPDATE " + table + " SET active=false;", Mode: "BATCH", BatchPlan: json.RawMessage(fmt.Sprintf(`{"table_schema":%q,"table_name":"stage7_items","primary_key_column":"id","scope_where":"","batch_size":2}`, schema))}
+	w := request(admin, "POST", base+"/migrations", batchInput, "", 201)
+	var batchBody struct {
+		Data struct {
+			Migration definition.Definition `json:"migration"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &batchBody); err != nil {
+		t.Fatal(err)
+	}
+	pauseBatch = true
+	partial := run(batchBody.Data.Migration, contracts.DirectionApply, e5.ExecutionID, "", contracts.JobStatusPartial)
+	if partial.CommittedBatches != 1 || partial.CommittedRows != 2 {
+		t.Fatalf("partial progress: %+v", partial)
+	}
+	pauseBatch = false
+	resumed := run(batchBody.Data.Migration, contracts.DirectionResume, e5.ExecutionID, partial.ExecutionID, contracts.JobStatusSuccess)
+	if resumed.CommittedBatches != 3 || resumed.CommittedRows != 5 {
+		t.Fatalf("resumed progress: %+v", resumed)
+	}
+	var changed int
+	if err := target.QueryRowContext(ctx, "SELECT count(*) FROM "+table+" WHERE active").Scan(&changed); err != nil || changed != 5 {
+		t.Fatalf("batch row count: %d %v", changed, err)
+	}
+	activeHead, err := evidence.ActiveHead(ctx, connection.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := create("Failed", "ALTER TABLE "+table+" ADD COLUMN active boolean;", "SELECT 1;")
+	run(failed, contracts.DirectionApply, activeHead.ExecutionID, "", contracts.JobStatusFailed)
+	w = request(admin, "GET", base+"/history?hide_rollback=false", nil, "", 200)
+	if strings.Contains(w.Body.String(), `"migration_id":"`+failed.ID+`"`) {
+		t.Fatal("failed attempt entered committed history")
+	}
+	request(admin, "PATCH", base+"/migrations/"+failed.ID, map[string]any{"expected_revision": 1, "title": "Replace SQL", "up_sql": "SELECT 2", "down_sql": "SELECT 3", "mode": "NORMAL"}, "", 409)
+	request(viewerID, "POST", base+"/migrations", definition.Input{Title: "Forbidden", UpSQL: "SELECT 1", DownSQL: "SELECT 2", Mode: "NORMAL", BatchPlan: json.RawMessage(`{}`)}, "", 403)
+	if err := p.SetGrant(ctx, admin, groups[viewerID], connection.ID, contracts.AccessNone); err != nil {
+		t.Fatal(err)
+	}
+	request(viewerID, "GET", base+"/history", nil, "", 401)
+}

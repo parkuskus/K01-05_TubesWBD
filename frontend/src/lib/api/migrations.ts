@@ -25,18 +25,14 @@ export type MigrationDefinition = DraftInput & {
   database_id: string;
   version: string;
   revision_id: string;
+  revision: number;
+  checksum: string;
+  state: "DRAFT" | "IN_REVIEW" | "LOCKED";
   ever_executed: boolean;
-  expected_active_head: string;
-  active_execution_id: string;
-  capabilities: {
-    edit: boolean;
-    request_apply: boolean;
-    request_rollback: boolean;
-    request_forward: boolean;
-  };
 };
 export type ValidationReport = {
   revision_id: string;
+  checksum: string;
   valid: boolean;
   checks: { code: string; valid: boolean; message: string }[];
   warnings: string[];
@@ -54,6 +50,8 @@ export type OperationSummary = {
   job_id: string | null;
 };
 export type OperationRequest = OperationSummary & {
+  created_by: string;
+  revision: number;
   round: number;
   plan_checksum: string;
   compatibility_notes: string;
@@ -70,24 +68,24 @@ export type OperationRequest = OperationSummary & {
     leader_id: string | null;
     leader_name: string | null;
     status: "PENDING" | "APPROVED" | "REJECTED" | "STALE";
-    can_approve: boolean;
   }[];
-  capabilities: { enqueue: boolean };
 };
-export type OperationInput =
-  | {
-      migration_id: string;
-      revision_id: string;
-      direction: "APPLY" | "ROLLBACK" | "FORWARD";
-      expected_active_head: string;
-      origin_execution_id?: string;
-    }
-  | { direction: "RESUME" | "COMPENSATE"; origin_execution_id: string };
+export type OperationInput = {
+  migration_id: string;
+  revision: number;
+  direction: Direction;
+  expected_head: string;
+  origin_execution_id?: string;
+};
 export type Job = {
   job_id: string;
   request_id: string;
   execution_id: string;
   database_id: string;
+  migration_id: string;
+  revision: number;
+  expected_head: string;
+  origin_execution_id: string;
   direction: Direction;
   mode: ExecutionMode;
   status: JobStatus;
@@ -103,7 +101,7 @@ export type Job = {
   capabilities: { request_resume: boolean; request_compensation: boolean };
   created_at: string;
   updated_at: string;
-  completed_at: string | null;
+  completed_at?: string | null;
 };
 export type JobAttempt = {
   attempt_id: string;
@@ -131,67 +129,240 @@ export type HistoryEvent = {
   committed_at: string;
 };
 
+export type HistoryPage = {
+  events: HistoryEvent[];
+  next_cursor: string | null;
+  active_head: {
+    execution_id: string;
+    migration_id: string;
+    version: number;
+    unresolved_reason: string;
+  };
+  rollback_origins: Record<string, string>;
+};
+
+export type DefinitionDTO = {
+  id: string;
+  database_id: string;
+  version: number;
+  revision: number;
+  checksum: string;
+  state: MigrationDefinition["state"];
+  attempted_at: string | null;
+  title: string;
+  up_sql: string;
+  down_sql: string;
+  irreversible: boolean;
+  reason: string;
+  mode: ExecutionMode;
+  batch_plan: BatchConfig | Record<string, never>;
+  notes: string;
+};
+export type OperationDTO = {
+  id: string;
+  database_id: string;
+  migration_id: string;
+  revision: number;
+  direction: Direction;
+  expected_head: string;
+  origin_execution_id?: string;
+  checksum: string;
+  status: OperationStatus;
+  review_round: number;
+  created_by: string;
+  created_at: string;
+  migration: DefinitionDTO;
+  requirements: {
+    group_id: string;
+    group_name: string;
+    leader_user_id: string;
+    leader_username: string;
+    grant_level: 1 | 2;
+    vote?: { actor_id: string; decision: string; created_at: string };
+  }[];
+};
+
+function definition(item: DefinitionDTO): MigrationDefinition {
+  return {
+    id: item.id,
+    database_id: item.database_id,
+    version: String(item.version),
+    revision: item.revision,
+    revision_id: `${item.id}:${item.revision}`,
+    checksum: item.checksum,
+    state: item.state,
+    ever_executed: item.attempted_at !== null || item.state === "LOCKED",
+    title: item.title,
+    up_sql: item.up_sql,
+    down_sql: item.down_sql,
+    is_irreversible: item.irreversible,
+    irreversible_reason: item.reason,
+    mode: item.mode,
+    batch: item.mode === "BATCH" ? (item.batch_plan as BatchConfig) : null,
+    compatibility_notes: item.notes,
+  };
+}
+
+function draft(input: DraftInput) {
+  return {
+    title: input.title,
+    up_sql: input.up_sql,
+    down_sql: input.down_sql,
+    irreversible: input.is_irreversible,
+    reason: input.irreversible_reason,
+    mode: input.mode,
+    batch_plan: input.batch ?? {},
+    notes: input.compatibility_notes,
+  };
+}
+
+type JobLink = Pick<Job, "job_id" | "request_id">;
+
+function review(item: OperationDTO, jobs: JobLink[]): OperationRequest {
+  const migration = definition(item.migration);
+  return {
+    id: item.id,
+    database_id: item.database_id,
+    migration_id: item.migration_id,
+    revision: item.revision,
+    created_by: item.created_by,
+    title: migration.title,
+    direction: item.direction,
+    status: item.status,
+    created_at: item.created_at,
+    job_id: jobs.find((job) => job.request_id === item.id)?.job_id ?? null,
+    round: item.review_round,
+    plan_checksum: item.checksum,
+    compatibility_notes: migration.compatibility_notes,
+    plan: {
+      ...migration,
+      expected_active_head: item.expected_head,
+      origin_execution_id: item.origin_execution_id ?? "",
+    },
+    requirements: item.requirements.map((group) => ({
+      group_id: group.group_id,
+      group_name: group.group_name,
+      access_level: group.grant_level,
+      leader_id: group.leader_user_id,
+      leader_name: group.leader_username,
+      status:
+        item.status === "STALE"
+          ? "STALE"
+          : group.vote?.decision === "APPROVE"
+            ? "APPROVED"
+            : "PENDING",
+    })),
+  };
+}
+
 export function migrationApi(api: ApiClient) {
   const database = (id: string) => `/databases/${resourceID(id)}`;
-  const definition = (id: string, migration: string) =>
+  const definitionPath = (id: string, migration: string) =>
     `${database(id)}/migrations/${resourceID(migration)}`;
   const operation = (id: string) => `/operation-requests/${resourceID(id)}`;
+  const jobs = (id: string, signal?: AbortSignal) =>
+    resource<{ jobs: JobLink[] }>(api, `${database(id)}/jobs`, signal);
   return {
-    list: (id: string, signal?: AbortSignal) =>
-      resource<{ migrations: MigrationDefinition[] }>(api, `${database(id)}/migrations`, signal),
-    get: (id: string, migration: string, signal?: AbortSignal) =>
-      resource<MigrationDefinition>(api, definition(id, migration), signal),
-    create: (id: string, input: DraftInput) =>
-      mutationResource<MigrationDefinition>(api, `${database(id)}/migrations`, json("POST", input)),
-    update: (id: string, migration: string, expected_revision: string, input: DraftInput) =>
-      mutationResource<MigrationDefinition>(
+    list: async (id: string, signal?: AbortSignal) => {
+      const data = await resource<{ migrations: DefinitionDTO[] }>(
         api,
-        definition(id, migration),
-        json("PATCH", { ...input, expected_revision }),
+        `${database(id)}/migrations`,
+        signal,
+      );
+      return { migrations: data.migrations.map(definition) };
+    },
+    get: async (id: string, migration: string, signal?: AbortSignal) =>
+      definition(
+        (await resource<{ migration: DefinitionDTO }>(api, definitionPath(id, migration), signal))
+          .migration,
       ),
-    validate: (id: string, migration: string, expected_revision: string) =>
-      mutationResource<ValidationReport>(
-        api,
-        `${definition(id, migration)}/validate`,
-        json("POST", { expected_revision }),
+    create: async (id: string, input: DraftInput) =>
+      definition(
+        (
+          await mutationResource<{ migration: DefinitionDTO }>(
+            api,
+            `${database(id)}/migrations`,
+            json("POST", draft(input)),
+          )
+        ).migration,
       ),
-    operations: (id: string, signal?: AbortSignal) =>
-      resource<{ requests: OperationSummary[] }>(api, `${database(id)}/operation-requests`, signal),
-    operation: (id: string, signal?: AbortSignal) =>
-      resource<OperationRequest>(api, operation(id), signal),
-    requestOperation: (id: string, input: OperationInput) =>
-      mutationResource<OperationRequest>(
+    update: async (id: string, migration: string, expected_revision: number, input: DraftInput) =>
+      definition(
+        (
+          await mutationResource<{ migration: DefinitionDTO }>(
+            api,
+            definitionPath(id, migration),
+            json("PATCH", { ...draft(input), expected_revision }),
+          )
+        ).migration,
+      ),
+    validate: async (id: string, migration: string) => {
+      const { validation } = await mutationResource<{
+        validation: {
+          revision: number;
+          checksum: string;
+          valid: boolean;
+          errors: { code: string; message: string }[];
+          warnings: { code: string; message: string }[];
+        };
+      }>(api, `${definitionPath(id, migration)}/validate`, json("POST", {}));
+      return {
+        revision_id: `${migration}:${validation.revision}`,
+        checksum: validation.checksum,
+        valid: validation.valid,
+        checks: validation.errors.map((error) => ({ ...error, valid: false })),
+        warnings: validation.warnings.map((warning) => warning.message),
+      };
+    },
+    operations: async (id: string, signal?: AbortSignal) => {
+      const [data, queued] = await Promise.all([
+        resource<{ requests: OperationDTO[] }>(api, `${database(id)}/operation-requests`, signal),
+        jobs(id, signal),
+      ]);
+      return { requests: data.requests.map((item) => review(item, queued.jobs)) };
+    },
+    operation: async (id: string, signal?: AbortSignal) => {
+      const { request } = await resource<{ request: OperationDTO }>(api, operation(id), signal);
+      const queued = await jobs(request.database_id, signal);
+      return review(request, queued.jobs);
+    },
+    requestOperation: async (id: string, input: OperationInput) => {
+      const { request } = await mutationResource<{ request: OperationDTO }>(
         api,
         `${database(id)}/operation-requests`,
         json("POST", input),
-      ),
+      );
+      return review(request, []);
+    },
     approve: (request: OperationRequest, group_id: string) =>
       api.request(
         `${operation(request.id)}/approvals`,
         json("POST", {
           group_id,
-          round: request.round,
-          plan_checksum: request.plan_checksum,
-          decision: "APPROVE",
+          review_round: request.round,
+          migration_revision: request.revision,
+          checksum: request.plan_checksum,
         }),
       ),
-    enqueue: (request: OperationRequest) =>
-      mutationResource<{ job_id: string; execution_id: string; status: JobStatus }>(
-        api,
-        `${operation(request.id)}/jobs`,
-        {
-          method: "POST",
-          headers: {
-            "Idempotency-Key": `operation-${request.id}-${request.round}-${request.plan_checksum}`,
+    enqueue: async (request: OperationRequest) =>
+      (
+        await mutationResource<{ job: Pick<Job, "job_id" | "execution_id" | "status"> }>(
+          api,
+          `${operation(request.id)}/enqueue`,
+          {
+            ...json("POST", {}),
+            headers: {
+              "Idempotency-Key": `operation-${request.id}-${request.round}-${request.plan_checksum}`,
+            },
           },
-        },
-      ),
-    job: (id: string, signal?: AbortSignal) =>
-      resource<Job>(api, `/jobs/${resourceID(id)}`, signal),
+        )
+      ).job,
+    job: async (id: string, signal?: AbortSignal) =>
+      (await resource<{ job: Job }>(api, `/jobs/${resourceID(id)}`, signal)).job,
     attempts: (id: string, signal?: AbortSignal) =>
       resource<{ attempts: JobAttempt[] }>(api, `/jobs/${resourceID(id)}/attempts`, signal),
     history: (id: string, hide: boolean, cursor: string, signal?: AbortSignal) =>
-      resource<{ events: HistoryEvent[]; next_cursor: string | null }>(
+      resource<HistoryPage>(
         api,
         `${database(id)}/history?${new URLSearchParams({ hide_rollback: String(hide), ...(cursor ? { cursor } : {}) })}`,
         signal,

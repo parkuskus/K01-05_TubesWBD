@@ -245,6 +245,9 @@ func TestPostgresRollbackCanEnterReviewFromLockedRevision(t *testing.T) {
 	if request.Status != "PENDING_REVIEW" || request.Direction != contracts.DirectionRollback {
 		t.Fatalf("rollback request not submitted for review: %+v", request)
 	}
+	if request.OriginExecutionID != "active-execution" {
+		t.Fatalf("rollback origin = %q, want reviewed active head", request.OriginExecutionID)
+	}
 }
 
 func TestPostgresResumeReviewBindsOriginAndRevalidationRequiresGate(t *testing.T) {

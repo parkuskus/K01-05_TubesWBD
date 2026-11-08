@@ -6,7 +6,7 @@ generate:
 migrate:
 	go run ./cmd/migrate
 
-run: generate
+run:
 	go run ./cmd/web
 
 worker:

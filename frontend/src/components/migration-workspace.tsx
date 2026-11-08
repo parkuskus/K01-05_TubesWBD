@@ -24,6 +24,7 @@ function MigrationList({ id, canCreate }: { id: string; canCreate: boolean }) {
   const migrations = useQuery({
     queryKey: ["migrations", id],
     queryFn: ({ signal }) => migrationApi(api).list(id, signal),
+    staleTime: 0,
   });
   const base = `/databases/${resourceID(id)}/migrations`;
   return (
@@ -71,7 +72,13 @@ function MigrationList({ id, canCreate }: { id: string; canCreate: boolean }) {
                   <td className="font-mono text-xs">{item.revision_id}</td>
                   <td>{item.mode === "BATCH" ? "Per batch" : "Biasa"}</td>
                   <td>
-                    <Badge>{item.ever_executed ? "Terkunci" : "Draft"}</Badge>
+                    <Badge>
+                      {item.ever_executed
+                        ? "Terkunci"
+                        : item.state === "IN_REVIEW"
+                          ? "Dalam review"
+                          : "Draft"}
+                    </Badge>
                   </td>
                 </tr>
               ))}

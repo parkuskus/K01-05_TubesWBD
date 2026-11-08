@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createApiClient } from "@/lib/api/client";
 import { SchemaDiffWorkspace } from "./schema-diff-workspace";
@@ -99,7 +99,7 @@ it("compares the selected schemas, explains destructive and unsupported changes,
   expect(await screen.findByText(/Perubahan destructive terdeteksi/)).toBeTruthy();
   expect(screen.getByText(/custom_function/)).toBeTruthy();
   expect((screen.getByLabelText("SQL usulan") as HTMLTextAreaElement).value).toBe(difference.sql);
-  expect(screen.queryByRole("button", { name: "Buat draft migration" })).toBeNull();
+  expect(screen.queryByRole("link", { name: "Siapkan draft migration" })).toBeNull();
   expect(fetcher.mock.calls.some(([, init]) => init.method === "POST")).toBe(false);
 });
 
@@ -118,36 +118,15 @@ it("rejects comparing a schema with itself without sending a diff request", asyn
   expect(fetcher.mock.calls.some(([path]) => String(path).includes("/schema-diff?"))).toBe(false);
 });
 
-it.each([false, true])(
-  "creates a recomputed draft or handles a server-side permission rejection (rejected=%s)",
-  async (rejected) => {
-    canDraft = true;
-    params = new URLSearchParams({ reference_schema: "reference", target_schema: "public" });
-    const fetcher = transport(rejected);
-    vi.stubGlobal("fetch", fetcher);
-    const user = userEvent.setup();
-    mount();
-    await user.click(await screen.findByRole("button", { name: "Buat draft migration" }));
-    await user.click(screen.getByRole("button", { name: "Buat draft" }));
-    if (rejected) {
-      expect(
-        await screen.findByText("Akses ditolak. Hak akses Anda mungkin telah berubah."),
-      ).toBeTruthy();
-      expect(screen.queryByText(/Draft #77 berhasil dibuat/)).toBeNull();
-    } else {
-      expect(await screen.findByText(/Draft #77 berhasil dibuat/)).toBeTruthy();
-      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    }
-    expect(fetcher).toHaveBeenCalledWith(
-      "/api/v1/databases/1/diff-drafts",
-      expect.objectContaining({
-        method: "POST",
-        body: JSON.stringify({
-          reference_schema: "reference",
-          target_schema: "public",
-          title: "Sync public with reference",
-        }),
-      }),
-    );
-  },
-);
+it("opens a fresh diff in the migration editor without creating an incomplete definition", async () => {
+  canDraft = true;
+  params = new URLSearchParams({ reference_schema: "reference", target_schema: "public" });
+  const fetcher = transport();
+  vi.stubGlobal("fetch", fetcher);
+  mount();
+  const link = await screen.findByRole("link", { name: "Siapkan draft migration" });
+  expect(link.getAttribute("href")).toBe(
+    "/databases/1/migrations/new?reference_schema=reference&target_schema=public",
+  );
+  expect(fetcher.mock.calls.some(([, init]) => init.method === "POST")).toBe(false);
+});

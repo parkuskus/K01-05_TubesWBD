@@ -1,7 +1,6 @@
 package approval
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -63,9 +62,11 @@ func BuildExecutionPlan(request Request, history []contracts.CommitHistoryEvent,
 		return contracts.ExecutionPlan{}, contracts.ErrInvalidExecutionPlan
 	}
 	if plan.Mode == contracts.ModeBatch {
-		if err := json.Unmarshal(request.Migration.BatchPlan, &plan.Batch); err != nil {
+		batch, err := request.Migration.Input.BatchConfig()
+		if err != nil {
 			return contracts.ExecutionPlan{}, contracts.ErrInvalidExecutionPlan
 		}
+		plan.Batch = batch
 	}
 	plan.PlanChecksum = plan.ComputeChecksum()
 	if err := plan.Validate(); err != nil {

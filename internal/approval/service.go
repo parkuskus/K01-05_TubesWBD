@@ -89,6 +89,9 @@ func (s *Service) SubmitWithOrigin(ctx context.Context, actor contracts.UserID, 
 	if needsOrigin != (strings.TrimSpace(originExecutionID) != "") {
 		return Request{}, ErrInvalidInput
 	}
+	if direction == contracts.DirectionRollback {
+		originExecutionID = expectedHead
+	}
 	if err := s.authorizer.RequireDatabaseAccess(ctx, actor, databaseID, contracts.ActionCreateMigration); err != nil {
 		return Request{}, err
 	}

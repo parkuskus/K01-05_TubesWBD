@@ -3,12 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createApiClient } from "@/lib/api/client";
-import type {
-  HistoryEvent,
-  Job,
-  MigrationDefinition,
-  OperationRequest,
-} from "@/lib/api/migrations";
+import type { HistoryEvent, Job, DefinitionDTO, OperationDTO } from "@/lib/api/migrations";
 import { ActivityWorkspace } from "./activity-workspace";
 import { HistoryWorkspace } from "./history-workspace";
 import { JobWorkspace } from "./job-workspace";
@@ -30,69 +25,65 @@ vi.mock("next/navigation", () => ({
   usePathname: () => pathname,
 }));
 
-const definition: MigrationDefinition = {
+const definition: DefinitionDTO = {
   id: "m1",
   database_id: "1",
   title: "Backfill items",
-  version: "1",
-  revision_id: "r1",
+  version: 1,
+  revision: 1,
+  checksum: "revision-checksum",
+  state: "DRAFT",
+  attempted_at: null,
   up_sql: "UPDATE public.items SET migrated = true;",
   down_sql: "UPDATE public.items SET migrated = false;",
-  is_irreversible: false,
-  irreversible_reason: "",
+  irreversible: false,
+  reason: "",
   mode: "NORMAL",
-  batch: null,
-  compatibility_notes: "Check compatibility with the reporting app.",
-  ever_executed: false,
-  expected_active_head: "E0",
-  active_execution_id: "",
-  capabilities: {
-    edit: true,
-    request_apply: true,
-    request_rollback: false,
-    request_forward: false,
-  },
+  batch_plan: {},
+  notes: "Check compatibility with the reporting app.",
 };
-const operation: OperationRequest = {
+const operation: OperationDTO = {
   id: "req1",
   database_id: "1",
   migration_id: "m1",
-  title: definition.title,
+  revision: 1,
   direction: "APPLY",
   status: "PENDING_REVIEW",
   created_at: "2026-11-06T00:00:00Z",
-  job_id: null,
-  round: 2,
-  plan_checksum: "approved-checksum",
-  compatibility_notes: definition.compatibility_notes,
-  plan: { ...definition, origin_execution_id: "" },
+  created_by: "leader",
+  review_round: 2,
+  checksum: "approved-checksum",
+  expected_head: "E0",
+  migration: definition,
   requirements: [
     {
       group_id: "viewers",
       group_name: "Reporting",
-      access_level: 1,
-      leader_id: "leader",
-      leader_name: "Viewer leader",
-      status: "PENDING",
-      can_approve: true,
+      grant_level: 1,
+      leader_user_id: "leader",
+      leader_username: "Viewer leader",
     },
     {
       group_id: "editors",
       group_name: "Core app",
-      access_level: 2,
-      leader_id: "other",
-      leader_name: "Editor leader",
-      status: "PENDING",
-      can_approve: false,
+      grant_level: 2,
+      leader_user_id: "other",
+      leader_username: "Editor leader",
     },
   ],
-  capabilities: { enqueue: false },
 };
+let head = { execution_id: "E0", migration_id: "", version: 0, unresolved_reason: "" };
+let queuedJobs: Job[] = [];
+let historyTest = false;
 const job: Job = {
   job_id: "j1",
   request_id: "req1",
   execution_id: "E1",
   database_id: "1",
+  migration_id: "m1",
+  revision: 1,
+  expected_head: "E0",
+  origin_execution_id: "E1",
   direction: "APPLY",
   mode: "BATCH",
   status: "RUNNING",
@@ -118,6 +109,11 @@ function transport(handler: Handler, level = 2) {
       return Promise.resolve(
         Response.json({ data: { database: { id: "1", name: "Inventory", level } } }),
       );
+    if (path.includes("/history?") && !path.includes("cursor=") && !historyTest)
+      return Promise.resolve(
+        data({ events: [], next_cursor: null, active_head: head, rollback_origins: { m1: "E1" } }),
+      );
+    if (path === "/api/v1/databases/1/jobs") return Promise.resolve(data({ jobs: queuedJobs }));
     return Promise.resolve(handler(path, init));
   });
   vi.stubGlobal("fetch", fetcher);
@@ -142,6 +138,10 @@ const errorResponse = (status: number, code: string) =>
   Response.json({ error: { code, message: "Unsafe internal detail" } }, { status });
 
 beforeEach(() => {
+  vi.clearAllMocks();
+  head = { execution_id: "E0", migration_id: "", version: 0, unresolved_reason: "" };
+  queuedJobs = [];
+  historyTest = false;
   api.setCsrfToken("test-csrf");
   params = new URLSearchParams();
   focusManager.setFocused(true);
@@ -174,7 +174,7 @@ it("blocks new draft creation for view-only users without loading migrations", a
 });
 
 it("creates an irreversible batch draft without down SQL and opens its saved URL", async () => {
-  const fetcher = transport(() => data({ ...definition, id: "m2" }, 201));
+  const fetcher = transport(() => data({ migration: { ...definition, id: "m2" } }, 201));
   const user = userEvent.setup();
   mount(<MigrationEditor id="1" />);
   fireEvent.change(await screen.findByLabelText("Judul migration"), {
@@ -191,11 +191,11 @@ it("creates an irreversible batch draft without down SQL and opens its saved URL
   await waitFor(() => expect(replace).toHaveBeenCalledWith("/databases/1/migrations/m2"));
   const [, init] = fetcher.mock.calls.find(([, init]) => init.method === "POST")!;
   expect(JSON.parse(String(init.body))).toMatchObject({
-    is_irreversible: true,
+    irreversible: true,
     down_sql: "",
-    irreversible_reason: "Original values cannot be restored",
+    reason: "Original values cannot be restored",
     mode: "BATCH",
-    batch: {
+    batch_plan: {
       table_schema: "public",
       table_name: "items",
       primary_key_column: "id",
@@ -209,7 +209,9 @@ it("creates an irreversible batch draft without down SQL and opens its saved URL
 
 it("sends optimistic revision and preserves the editor after a conflict", async () => {
   const fetcher = transport((_path, init) =>
-    init.method === "PATCH" ? errorResponse(409, "REVISION_CONFLICT") : data(definition),
+    init.method === "PATCH"
+      ? errorResponse(409, "REVISION_CONFLICT")
+      : data({ migration: definition }),
   );
   mount(<MigrationEditor id="1" migrationId="m1" />);
   fireEvent.change(await screen.findByLabelText("Judul migration"), {
@@ -221,7 +223,7 @@ it("sends optimistic revision and preserves the editor after a conflict", async 
     "Updated title",
   );
   const [, init] = fetcher.mock.calls.find(([, init]) => init.method === "PATCH")!;
-  expect(JSON.parse(String(init.body)).expected_revision).toBe("r1");
+  expect(JSON.parse(String(init.body)).expected_revision).toBe(1);
   expect((screen.getByRole("button", { name: "Simpan draft" }) as HTMLButtonElement).disabled).toBe(
     true,
   );
@@ -236,7 +238,7 @@ it("focuses API field errors and retains SQL for correction", async () => {
           { error: { code: "VALIDATION_FAILED", field_errors: { up_sql: "SQL up belum valid." } } },
           { status: 422 },
         )
-      : data(definition),
+      : data({ migration: definition }),
   );
   mount(<MigrationEditor id="1" migrationId="m1" />);
   await userEvent.click(await screen.findByRole("button", { name: "Simpan draft" }));
@@ -246,7 +248,7 @@ it("focuses API field errors and retains SQL for correction", async () => {
 });
 
 it("preserves down SQL and batch settings when switching execution options", async () => {
-  transport(() => data(definition));
+  transport(() => data({ migration: definition }));
   mount(<MigrationEditor id="1" migrationId="m1" />);
   fireEvent.change(await screen.findByLabelText("SQL down"), {
     target: { value: "UPDATE items SET count = 0;" },
@@ -267,14 +269,19 @@ it("requires saved validation, submits the original revision for review, and inv
   const fetcher = transport((path) =>
     path.endsWith("/validate")
       ? data({
-          revision_id: "r1",
-          valid: true,
-          checks: [{ code: "SQL", valid: true, message: "SQL valid" }],
-          warnings: ["Review application compatibility"],
+          validation: {
+            revision: 1,
+            checksum: definition.checksum,
+            valid: true,
+            errors: [],
+            warnings: [
+              { code: "COMPATIBILITY_UNVERIFIED", message: "Review application compatibility" },
+            ],
+          },
         })
       : path.endsWith("/operation-requests")
-        ? data(operation, 201)
-        : data(definition),
+        ? data({ request: operation }, 201)
+        : data({ migration: definition }),
   );
   mount(<MigrationEditor id="1" migrationId="m1" />);
   await screen.findByLabelText("SQL up");
@@ -286,9 +293,9 @@ it("requires saved validation, submits the original revision for review, and inv
   const [, init] = fetcher.mock.calls.find(([path]) => path.endsWith("/operation-requests"))!;
   expect(JSON.parse(String(init.body))).toEqual({
     migration_id: "m1",
-    revision_id: "r1",
+    revision: 1,
     direction: "APPLY",
-    expected_active_head: "E0",
+    expected_head: "E0",
   });
   fireEvent.change(screen.getByLabelText("SQL up"), {
     target: { value: "UPDATE items SET migrated = false;" },
@@ -300,33 +307,24 @@ it("requires saved validation, submits the original revision for review, and inv
   ).toBe(true);
 });
 
-it("keeps SQL locked after a failed attempt and offers rollback only for a reversible active head", async () => {
-  transport((path) =>
-    path.endsWith("/validate")
-      ? data({ revision_id: "r1", valid: true, checks: [], warnings: [] })
-      : data({
-          ...definition,
-          ever_executed: true,
-          active_execution_id: "E1",
-          capabilities: {
-            ...definition.capabilities,
-            request_apply: false,
-            request_rollback: true,
-          },
-        }),
+it("keeps SQL locked after an attempt and offers rollback only for the reversible active head", async () => {
+  head = { execution_id: "E1", migration_id: "m1", version: 1, unresolved_reason: "" };
+  transport(() =>
+    data({ migration: { ...definition, attempted_at: job.created_at, state: "LOCKED" } }),
   );
   mount(<MigrationEditor id="1" migrationId="m1" />);
   await screen.findByText(/Perbaikan SQL harus dibuat/);
   expect(screen.queryByRole("button", { name: "Simpan draft" })).toBeNull();
   expect((screen.getByLabelText("SQL up asli") as HTMLTextAreaElement).readOnly).toBe(true);
-  await userEvent.click(screen.getByRole("button", { name: "Validasi revisi tersimpan" }));
   expect(await screen.findByRole("button", { name: "Ajukan Rollback untuk review" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Ajukan Forward untuk review" })).toBeNull();
 });
 
 it("lets a view-only leader approve only their group and round without enqueue access", async () => {
   const fetcher = transport((path) =>
-    path.endsWith("/approvals") ? new Response(null, { status: 204 }) : data(operation),
+    path.endsWith("/approvals")
+      ? new Response(null, { status: 204 })
+      : data({ request: operation }),
   );
   mount(<OperationWorkspace id="req1" />);
   await userEvent.click(await screen.findByRole("button", { name: "Setujui untuk Reporting" }));
@@ -336,9 +334,9 @@ it("lets a view-only leader approve only their group and round without enqueue a
   const [, init] = fetcher.mock.calls.find(([, init]) => init.method === "POST")!;
   expect(JSON.parse(String(init.body))).toEqual({
     group_id: "viewers",
-    round: 2,
-    plan_checksum: "approved-checksum",
-    decision: "APPROVE",
+    migration_revision: 1,
+    review_round: 2,
+    checksum: "approved-checksum",
   });
   expect(screen.queryByRole("button", { name: "Masukkan ke antrean" })).toBeNull();
 });
@@ -347,7 +345,7 @@ it.each([403, 409])("handles approval rejection from the server (%s)", async (st
   transport((path) =>
     path.endsWith("/approvals")
       ? errorResponse(status, status === 409 ? "APPROVAL_STALE" : "FORBIDDEN")
-      : data(operation),
+      : data({ request: operation }),
   );
   mount(<OperationWorkspace id="req1" />);
   await userEvent.click(await screen.findByRole("button", { name: "Setujui untuk Reporting" }));
@@ -359,15 +357,15 @@ it.each([403, 409])("handles approval rejection from the server (%s)", async (st
 
 it("opens the job URL only after enqueue returns a job ID", async () => {
   const fetcher = transport((path) =>
-    path.endsWith("/jobs")
-      ? data({ job_id: "j1", execution_id: "E1", status: "PENDING" }, 202)
-      : data({ ...operation, status: "APPROVED", capabilities: { enqueue: true } }),
+    path.endsWith("/enqueue")
+      ? data({ job: { ...job, status: "PENDING" } }, 202)
+      : data({ request: { ...operation, status: "APPROVED" } }),
   );
   mount(<OperationWorkspace id="req1" />);
   await userEvent.click(await screen.findByRole("button", { name: "Masukkan ke antrean" }));
   await userEvent.click(screen.getByRole("button", { name: "Antrekan job" }));
   await waitFor(() => expect(push).toHaveBeenCalledWith("/jobs/j1"));
-  const [, init] = fetcher.mock.calls.find(([path]) => path.endsWith("/jobs"))!;
+  const [, init] = fetcher.mock.calls.find(([path]) => path.endsWith("/enqueue"))!;
   expect((init.headers as Headers).get("Idempotency-Key")).toBe(
     "operation-req1-2-approved-checksum",
   );
@@ -376,16 +374,12 @@ it("opens the job URL only after enqueue returns a job ID", async () => {
 it("checks the request after an ambiguous enqueue and never automatically publishes again", async () => {
   let queued = false;
   const fetcher = transport((path) => {
-    if (path.endsWith("/jobs")) {
+    if (path.endsWith("/enqueue")) {
       queued = true;
       throw new TypeError("Connection lost");
     }
-    return data({
-      ...operation,
-      status: queued ? "QUEUED" : "APPROVED",
-      job_id: queued ? "j1" : null,
-      capabilities: { enqueue: !queued },
-    });
+    queuedJobs = queued ? [job] : [];
+    return data({ request: { ...operation, status: queued ? "QUEUED" : "APPROVED" } });
   });
   mount(<OperationWorkspace id="req1" />);
   await userEvent.click(await screen.findByRole("button", { name: "Masukkan ke antrean" }));
@@ -399,7 +393,7 @@ it("loads a job from its deep link, updates only committed progress, and stops p
   vi.useFakeTimers();
   let current = { ...job };
   const fetcher = transport((path) =>
-    path.endsWith("/attempts") ? data({ attempts: [] }) : data(current),
+    path.endsWith("/attempts") ? data({ attempts: [] }) : data({ job: current }),
   );
   mount(<JobWorkspace id="j1" />);
   await act(async () => {
@@ -422,7 +416,7 @@ it("loads a job from its deep link, updates only committed progress, and stops p
 it("stops interval fetching while the page is hidden and resumes when focused", async () => {
   vi.useFakeTimers();
   const fetcher = transport((path) =>
-    path.endsWith("/attempts") ? data({ attempts: [] }) : data(job),
+    path.endsWith("/attempts") ? data({ attempts: [] }) : data({ job }),
   );
   mount(<JobWorkspace id="j1" />);
   await act(async () => {
@@ -446,13 +440,15 @@ it.each(["PARTIAL", "PARTIALLY_REVERTED"] as const)(
   async (status) => {
     const fetcher = transport((path) =>
       path.endsWith("/operation-requests")
-        ? data(operation, 201)
+        ? data({ request: operation }, 201)
         : path.endsWith("/attempts")
           ? data({ attempts: [] })
           : data({
-              ...job,
-              status,
-              capabilities: { request_resume: true, request_compensation: true },
+              job: {
+                ...job,
+                status,
+                capabilities: { request_resume: true, request_compensation: true },
+              },
             }),
     );
     mount(<JobWorkspace id="j1" />);
@@ -462,6 +458,9 @@ it.each(["PARTIAL", "PARTIALLY_REVERTED"] as const)(
     await waitFor(() => expect(push).toHaveBeenCalledWith("/operation-requests/req1"));
     const [, init] = fetcher.mock.calls.find(([, init]) => init.method === "POST")!;
     expect(JSON.parse(String(init.body))).toEqual({
+      migration_id: "m1",
+      revision: 1,
+      expected_head: "E0",
       direction: "COMPENSATE",
       origin_execution_id: "E1",
     });
@@ -475,9 +474,11 @@ it("keeps UNKNOWN gated even if recovery capabilities are incorrectly offered", 
     path.endsWith("/attempts")
       ? data({ attempts: [] })
       : data({
-          ...job,
-          status: "UNKNOWN",
-          capabilities: { request_resume: true, request_compensation: true },
+          job: {
+            ...job,
+            status: "UNKNOWN",
+            capabilities: { request_resume: true, request_compensation: true },
+          },
         }),
   );
   mount(<JobWorkspace id="j1" />);
@@ -505,7 +506,7 @@ it("shows failed attempts and the exact SQL separately from committed history", 
             },
           ],
         })
-      : data({ ...job, status: "FAILED" }),
+      : data({ job: { ...job, status: "FAILED" } }),
   );
   mount(<JobWorkspace id="j1" />);
   await userEvent.click(await screen.findByText(/Attempt 1 ·/));
@@ -516,6 +517,7 @@ it("shows failed attempts and the exact SQL separately from committed history", 
 });
 
 it("uses server-filtered E1–E5 history before pagination and resets the cursor when Hide rollback changes", async () => {
+  historyTest = true;
   params = new URLSearchParams({ cursor: "old-cursor" });
   const events: HistoryEvent[] = ["E1", "E2", "E3", "E4", "E5"].map((execution_id, index) => ({
     execution_id,
@@ -569,11 +571,12 @@ it.each([403, 404, 503])(
 );
 
 it("loads the review inbox for the selected accessible database and links to its job", async () => {
+  queuedJobs = [job];
   params = new URLSearchParams({ database: "1" });
   transport((path) =>
     path === "/api/v1/databases"
       ? data({ databases: [{ id: "1", name: "Inventory", level: 1 }] })
-      : data({ requests: [{ ...operation, status: "QUEUED", job_id: "j1" }] }),
+      : data({ requests: [{ ...operation, status: "QUEUED" }] }),
   );
   mount(<ActivityWorkspace />);
   expect((await screen.findByRole("link", { name: "Pantau job" })).getAttribute("href")).toBe(
@@ -591,7 +594,7 @@ it("hides previously loaded job details when access is revoked", async () => {
       ? errorResponse(403, "FORBIDDEN")
       : path.endsWith("/attempts")
         ? data({ attempts: [] })
-        : data(job),
+        : data({ job }),
   );
   mount(<JobWorkspace id="j1" />);
   await screen.findByRole("progressbar");
@@ -605,12 +608,12 @@ it("hides previously loaded job details when access is revoked", async () => {
 it("keeps the same enqueue key after checking an unsuccessful ambiguous submission", async () => {
   let submissions = 0;
   const fetcher = transport((path) => {
-    if (path.endsWith("/jobs")) {
+    if (path.endsWith("/enqueue")) {
       submissions++;
       if (submissions === 1) throw new TypeError("Connection lost");
-      return data({ job_id: "j1", execution_id: "E1", status: "PENDING" }, 202);
+      return data({ job: { ...job, status: "PENDING" } }, 202);
     }
-    return data({ ...operation, status: "APPROVED", capabilities: { enqueue: true } });
+    return data({ request: { ...operation, status: "APPROVED" } });
   });
   mount(<OperationWorkspace id="req1" />);
   await userEvent.click(await screen.findByRole("button", { name: "Masukkan ke antrean" }));
@@ -635,9 +638,11 @@ it("requests a resume of the same execution and handles a forbidden recovery", a
       : path.endsWith("/attempts")
         ? data({ attempts: [] })
         : data({
-            ...job,
-            status: "PARTIAL",
-            capabilities: { request_resume: true, request_compensation: false },
+            job: {
+              ...job,
+              status: "PARTIAL",
+              capabilities: { request_resume: true, request_compensation: false },
+            },
           }),
   );
   mount(<JobWorkspace id="j1" />);
@@ -645,7 +650,13 @@ it("requests a resume of the same execution and handles a forbidden recovery", a
   await userEvent.click(screen.getByRole("button", { name: "Ajukan review pemulihan" }));
   expect(await screen.findByRole("alert")).toBeTruthy();
   const [, init] = fetcher.mock.calls.find(([, init]) => init.method === "POST")!;
-  expect(JSON.parse(String(init.body))).toEqual({ direction: "RESUME", origin_execution_id: "E1" });
+  expect(JSON.parse(String(init.body))).toEqual({
+    migration_id: "m1",
+    revision: 1,
+    expected_head: "E0",
+    direction: "RESUME",
+    origin_execution_id: "E1",
+  });
   expect(screen.getByRole("dialog")).toBeTruthy();
 });
 
@@ -654,10 +665,12 @@ it("explains unsafe compensation and prevents another recovery submission", asyn
     path.endsWith("/attempts")
       ? data({ attempts: [] })
       : data({
-          ...job,
-          status: "PARTIALLY_REVERTED",
-          error_code: "UNSAFE_BATCH_COMPENSATION",
-          capabilities: { request_resume: true, request_compensation: true },
+          job: {
+            ...job,
+            status: "PARTIALLY_REVERTED",
+            error_code: "UNSAFE_BATCH_COMPENSATION",
+            capabilities: { request_resume: true, request_compensation: true },
+          },
         }),
   );
   mount(<JobWorkspace id="j1" />);
@@ -671,25 +684,16 @@ it("explains unsafe compensation and prevents another recovery submission", asyn
 it.each(["ROLLBACK", "FORWARD"] as const)(
   "submits %s with the saved revision and head, without replacement SQL",
   async (direction) => {
+    head =
+      direction === "ROLLBACK"
+        ? { execution_id: "E1", migration_id: "m1", version: 1, unresolved_reason: "" }
+        : { execution_id: "E0", migration_id: "", version: 0, unresolved_reason: "" };
     const fetcher = transport((path) =>
-      path.endsWith("/validate")
-        ? data({ revision_id: "r1", valid: true, checks: [], warnings: [] })
-        : path.endsWith("/operation-requests")
-          ? data(operation, 201)
-          : data({
-              ...definition,
-              active_execution_id: "E1",
-              ever_executed: true,
-              capabilities: {
-                edit: false,
-                request_apply: false,
-                request_rollback: direction === "ROLLBACK",
-                request_forward: direction === "FORWARD",
-              },
-            }),
+      path.endsWith("/operation-requests")
+        ? data({ request: operation }, 201)
+        : data({ migration: { ...definition, attempted_at: job.created_at, state: "LOCKED" } }),
     );
     mount(<MigrationEditor id="1" migrationId="m1" />);
-    await userEvent.click(await screen.findByRole("button", { name: "Validasi revisi tersimpan" }));
     await userEvent.click(
       await screen.findByRole("button", {
         name: `Ajukan ${direction === "ROLLBACK" ? "Rollback" : "Forward"} untuk review`,
@@ -700,10 +704,78 @@ it.each(["ROLLBACK", "FORWARD"] as const)(
     const [, init] = fetcher.mock.calls.find(([path]) => path.endsWith("/operation-requests"))!;
     expect(JSON.parse(String(init.body))).toEqual({
       migration_id: "m1",
-      revision_id: "r1",
+      revision: 1,
       direction,
-      expected_active_head: "E0",
-      ...(direction === "ROLLBACK" ? { origin_execution_id: "E1" } : {}),
+      expected_head: head.execution_id,
+      ...(direction === "FORWARD" ? { origin_execution_id: "E1" } : {}),
     });
   },
 );
+
+it("loads a fresh schema diff into the new editor and requires recovery SQL before saving", async () => {
+  params = new URLSearchParams({ reference_schema: "reference", target_schema: "public" });
+  const fetcher = transport((path) =>
+    path.includes("/schema-diff?")
+      ? data({ diff: { sql: "ALTER TABLE public.items ADD COLUMN label text;" } })
+      : data({ migration: definition }),
+  );
+  mount(<MigrationEditor id="1" />);
+  expect(((await screen.findByLabelText("SQL up")) as HTMLTextAreaElement).value).toBe(
+    "ALTER TABLE public.items ADD COLUMN label text;",
+  );
+  expect((screen.getByLabelText("Judul migration") as HTMLInputElement).value).toBe(
+    "Sync public with reference",
+  );
+  expect((screen.getByLabelText("SQL down") as HTMLTextAreaElement).required).toBe(true);
+  expect(fetcher.mock.calls.some(([, init]) => init.method === "POST")).toBe(false);
+});
+
+it("keeps an existing definition read-only for view-only users and never loads execution state", async () => {
+  const fetcher = transport(() => data({ migration: definition }), 1);
+  mount(<MigrationEditor id="1" migrationId="m1" />);
+  expect(((await screen.findByLabelText("SQL up asli")) as HTMLTextAreaElement).readOnly).toBe(
+    true,
+  );
+  expect(screen.queryByRole("button", { name: "Simpan draft" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Validasi revisi tersimpan" })).toBeNull();
+  expect(fetcher.mock.calls.some(([path]) => path.includes("/history"))).toBe(false);
+});
+
+it("rejects validation for a different checksum even when the revision number matches", async () => {
+  transport((path) =>
+    path.endsWith("/validate")
+      ? data({
+          validation: { revision: 1, checksum: "changed", valid: true, errors: [], warnings: [] },
+        })
+      : data({ migration: definition }),
+  );
+  mount(<MigrationEditor id="1" migrationId="m1" />);
+  await userEvent.click(await screen.findByRole("button", { name: "Validasi revisi tersimpan" }));
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Ajukan Apply untuk review" })).toBeNull();
+});
+
+it("preserves the original scope when requesting recovery from a later recovery job", async () => {
+  const fetcher = transport((path) =>
+    path.endsWith("/operation-requests")
+      ? data({ request: operation }, 201)
+      : path.endsWith("/attempts")
+        ? data({ attempts: [] })
+        : data({
+            job: {
+              ...job,
+              direction: "RESUME",
+              execution_id: "recovery-execution",
+              origin_execution_id: "E1",
+              status: "PARTIAL",
+              capabilities: { request_resume: true, request_compensation: true },
+            },
+          }),
+  );
+  mount(<JobWorkspace id="j1" />);
+  await userEvent.click(await screen.findByRole("button", { name: "Ajukan lanjutkan" }));
+  await userEvent.click(screen.getByRole("button", { name: "Ajukan review pemulihan" }));
+  await waitFor(() => expect(push).toHaveBeenCalledWith("/operation-requests/req1"));
+  const [, init] = fetcher.mock.calls.find(([, init]) => init.method === "POST")!;
+  expect(JSON.parse(String(init.body)).origin_execution_id).toBe("E1");
+});

@@ -6,11 +6,10 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { useAuth } from "@/components/auth-provider";
 import { DatabaseHeading } from "@/components/database-viewer";
-import { MutationDialog, ResourceError, SelectField, validateText } from "@/components/resource-ui";
-import { Button } from "@/components/ui/button";
-import { Badge, EmptyState, LoadingState, SqlField, TextField } from "@/components/ui/primitives";
+import { ResourceError, SelectField } from "@/components/resource-ui";
+import { Button, buttonStyles } from "@/components/ui/button";
+import { Badge, EmptyState, LoadingState, SqlField } from "@/components/ui/primitives";
 import { TableViewport } from "@/components/workspace-ui";
-import { ApiError } from "@/lib/api/client";
 import { databaseApi, type SchemaDiff } from "@/lib/api/databases";
 import { resourceID } from "@/lib/api/resources";
 
@@ -152,8 +151,6 @@ export function SchemaDiffWorkspace({ id }: { id: string }) {
 }
 
 function DiffResult({ id, diff, canDraft }: { id: string; diff: SchemaDiff; canDraft: boolean }) {
-  const { api } = useAuth();
-  const [created, setCreated] = useState("");
   const destructive = diff.changes.some((change) => change.risk === "destructive");
   return (
     <div className="min-w-0 space-y-6">
@@ -233,45 +230,13 @@ function DiffResult({ id, diff, canDraft }: { id: string; diff: SchemaDiff; canD
           hint="SQL ini belum dijalankan. Draft tetap memerlukan tinjauan sebelum eksekusi."
         />
       )}
-      {created ? (
-        <p role="status" className="rounded-md bg-accent-soft p-4 text-sm leading-6 text-accent">
-          Draft #{created} berhasil dibuat. Lengkapi SQL down atau alasan irreversible sebelum
-          mengajukan review.{" "}
-          <Link
-            className="underline underline-offset-4"
-            href={`/databases/${resourceID(id)}/migrations/${resourceID(created)}`}
-          >
-            Buka editor migration
-          </Link>
-        </p>
-      ) : canDraft && diff.sql ? (
-        <MutationDialog
-          title="Buat draft dari schema diff"
-          description="Server akan membandingkan ulang schema sebelum menyimpan draft. SQL tidak langsung dijalankan."
-          submitLabel="Buat draft"
-          trigger={<Button>Buat draft migration</Button>}
-          onSubmit={async (values) => {
-            const result = await databaseApi(api).createDiffDraft(id, {
-              reference_schema: diff.reference_schema,
-              target_schema: diff.target_schema,
-              title: validateText(values.get("title"), "title", 200),
-            });
-            if (!result?.migration_id)
-              throw new ApiError("Respons draft tidak valid.", 200, "INVALID_RESPONSE");
-            setCreated(result.migration_id);
-          }}
+      {canDraft && diff.sql ? (
+        <Link
+          href={`/databases/${resourceID(id)}/migrations/new?${new URLSearchParams({ reference_schema: diff.reference_schema, target_schema: diff.target_schema })}`}
+          className={buttonStyles()}
         >
-          {(errors) => (
-            <TextField
-              id="diff-draft-title"
-              name="title"
-              label="Judul migration"
-              defaultValue={`Sync ${diff.target_schema} with ${diff.reference_schema}`}
-              required
-              error={errors.title}
-            />
-          )}
-        </MutationDialog>
+          Siapkan draft migration
+        </Link>
       ) : (
         !canDraft && (
           <p className="text-sm text-ink-secondary">

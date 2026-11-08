@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/components/auth-provider";
@@ -15,6 +15,7 @@ import {
 import { Button, buttonStyles } from "@/components/ui/button";
 import { Badge, EmptyState, LoadingState, SqlField, TextField } from "@/components/ui/primitives";
 import { ApiError } from "@/lib/api/client";
+import { databaseApi } from "@/lib/api/databases";
 import {
   migrationApi,
   type DraftInput,
@@ -29,9 +30,13 @@ export function MigrationEditor({ id, migrationId }: { id: string; migrationId?:
     <MigrationFrame id={id}>
       {(database) =>
         migrationId ? (
-          <ExistingEditor id={id} migrationId={migrationId} />
+          <ExistingEditor
+            id={id}
+            migrationId={migrationId}
+            canEdit={database.capabilities.create_migration}
+          />
         ) : database.capabilities.create_migration ? (
-          <EditorForm id={id} />
+          <NewEditor id={id} />
         ) : (
           <EmptyState
             title="Akses ditolak"
@@ -43,11 +48,44 @@ export function MigrationEditor({ id, migrationId }: { id: string; migrationId?:
   );
 }
 
-function ExistingEditor({ id, migrationId }: { id: string; migrationId: string }) {
+function NewEditor({ id }: { id: string }) {
+  const { api } = useAuth();
+  const params = useSearchParams();
+  const reference = params.get("reference_schema") ?? "";
+  const target = params.get("target_schema") ?? "";
+  const fromDiff = !!(reference && target);
+  const diff = useQuery({
+    queryKey: ["databases", id, "schema-diff", reference, target],
+    queryFn: ({ signal }) => databaseApi(api).diff(id, reference, target, signal),
+    enabled: fromDiff,
+    staleTime: 0,
+  });
+  if (fromDiff && diff.isPending) return <LoadingState />;
+  if (fromDiff && diff.isError) return <ResourceError error={diff.error} retry={diff.refetch} />;
+  return (
+    <EditorForm
+      key={`${reference}/${target}`}
+      id={id}
+      initialSQL={diff.data?.sql}
+      initialTitle={fromDiff ? `Sync ${target} with ${reference}` : undefined}
+    />
+  );
+}
+
+function ExistingEditor({
+  id,
+  migrationId,
+  canEdit,
+}: {
+  id: string;
+  migrationId: string;
+  canEdit: boolean;
+}) {
   const { api } = useAuth();
   const definition = useQuery({
     queryKey: ["migrations", id, migrationId],
     queryFn: ({ signal }) => migrationApi(api).get(id, migrationId, signal),
+    staleTime: 0,
   });
   if (definition.isPending) return <LoadingState />;
   if (definition.isError)
@@ -57,11 +95,24 @@ function ExistingEditor({ id, migrationId }: { id: string; migrationId: string }
       key={`${definition.data.id}/${definition.data.revision_id}`}
       id={id}
       definition={definition.data}
+      canEdit={canEdit}
     />
   );
 }
 
-function EditorForm({ id, definition }: { id: string; definition?: MigrationDefinition }) {
+function EditorForm({
+  id,
+  definition,
+  canEdit = true,
+  initialSQL,
+  initialTitle,
+}: {
+  id: string;
+  definition?: MigrationDefinition;
+  canEdit?: boolean;
+  initialSQL?: string;
+  initialTitle?: string;
+}) {
   const { api } = useAuth();
   const migrations = migrationApi(api);
   const client = useQueryClient();
@@ -75,7 +126,30 @@ function EditorForm({ id, definition }: { id: string; definition?: MigrationDefi
   const [fields, setFields] = useState<Record<string, string>>({});
   const [report, setReport] = useState<ValidationReport | null>(null);
   const [conflict, setConflict] = useState(false);
-  const editable = !definition || (!definition.ever_executed && definition.capabilities.edit);
+  const editable =
+    canEdit && (!definition || (!definition.ever_executed && definition.state === "DRAFT"));
+  const history = useQuery({
+    queryKey: ["migration-head", id],
+    queryFn: ({ signal }) => migrations.history(id, false, "", signal),
+    enabled: !!definition && canEdit,
+    staleTime: 0,
+  });
+  const head = history.data?.active_head;
+  const origin = definition ? history.data?.rollback_origins[definition.id] : undefined;
+  const directions =
+    !definition || !head || head.unresolved_reason
+      ? []
+      : definition.state === "DRAFT" && Number(definition.version) === head.version + 1
+        ? ["APPLY" as const]
+        : definition.state === "LOCKED" &&
+            definition.id === head.migration_id &&
+            !definition.is_irreversible
+          ? ["ROLLBACK" as const]
+          : definition.state === "LOCKED" &&
+              Number(definition.version) === head.version + 1 &&
+              origin
+            ? ["FORWARD" as const]
+            : [];
   const base = `/databases/${resourceID(id)}/migrations`;
   useEffect(() => {
     const first = form.current?.querySelector<HTMLElement>('[aria-invalid="true"]');
@@ -95,7 +169,13 @@ function EditorForm({ id, definition }: { id: string; definition?: MigrationDefi
       {definition && (
         <p className="text-sm [overflow-wrap:anywhere] text-ink-secondary">
           Revisi <span className="font-mono">{definition.revision_id}</span> ·{" "}
-          <Badge>{definition.ever_executed ? "SQL terkunci" : "Draft"}</Badge>
+          <Badge>
+            {definition.ever_executed
+              ? "SQL terkunci"
+              : definition.state === "IN_REVIEW"
+                ? "Dalam review"
+                : "Draft"}
+          </Badge>
         </p>
       )}
       {definition?.ever_executed && (
@@ -142,7 +222,7 @@ function EditorForm({ id, definition }: { id: string; definition?: MigrationDefi
             setFields({});
             try {
               const saved = definition
-                ? await migrations.update(id, definition.id, definition.revision_id, input)
+                ? await migrations.update(id, definition.id, definition.revision, input)
                 : await migrations.create(id, input);
               if (!saved.id || !saved.revision_id)
                 throw new ApiError("Respons draft tidak valid.", 200, "INVALID_RESPONSE");
@@ -170,7 +250,7 @@ function EditorForm({ id, definition }: { id: string; definition?: MigrationDefi
               id="migration-title"
               name="title"
               label="Judul migration"
-              defaultValue={definition?.title ?? ""}
+              defaultValue={definition?.title ?? initialTitle ?? ""}
               required
               maxLength={200}
               error={fields.title}
@@ -179,7 +259,7 @@ function EditorForm({ id, definition }: { id: string; definition?: MigrationDefi
               id="migration-up"
               name="up_sql"
               label="SQL up"
-              defaultValue={definition?.up_sql ?? ""}
+              defaultValue={definition?.up_sql ?? initialSQL ?? ""}
               required
               error={fields.up_sql}
               hint="SQL diperiksa dan diajukan untuk review sebelum masuk antrean."
@@ -267,6 +347,7 @@ function EditorForm({ id, definition }: { id: string; definition?: MigrationDefi
                   label="Ukuran batch"
                   type="number"
                   min={1}
+                  max={10000}
                   step={1}
                   defaultValue={definition?.batch?.batch_size ?? 10000}
                   required
@@ -319,7 +400,7 @@ function EditorForm({ id, definition }: { id: string; definition?: MigrationDefi
           Muat revisi terbaru
         </ActionButton>
       )}
-      {definition && (
+      {definition && canEdit && (
         <section className="min-w-0 space-y-5 border-t border-line-soft pt-6">
           <h3 className="text-base font-semibold">Validasi & pengajuan review</h3>
           <p className="text-sm leading-6 text-ink-secondary">
@@ -331,23 +412,29 @@ function EditorForm({ id, definition }: { id: string; definition?: MigrationDefi
               Simpan perubahan sebelum validasi dan pengajuan review.
             </p>
           )}
-          <ActionButton
-            disabled={dirty || pending || conflict}
-            action={async () => {
-              setReport(null);
-              setPending(true);
-              try {
-                const next = await migrations.validate(id, definition.id, definition.revision_id);
-                if (next.revision_id !== definition.revision_id)
-                  throw new ApiError("Revisi berubah.", 409, "REVISION_CONFLICT");
-                setReport(next);
-              } finally {
-                setPending(false);
-              }
-            }}
-          >
-            Validasi revisi tersimpan
-          </ActionButton>
+          {history.isError && <ResourceError error={history.error} retry={history.refetch} />}
+          {definition.state === "DRAFT" && (
+            <ActionButton
+              disabled={dirty || pending || conflict}
+              action={async () => {
+                setReport(null);
+                setPending(true);
+                try {
+                  const next = await migrations.validate(id, definition.id);
+                  if (
+                    next.revision_id !== definition.revision_id ||
+                    next.checksum !== definition.checksum
+                  )
+                    throw new ApiError("Revisi berubah.", 409, "REVISION_CONFLICT");
+                  setReport(next);
+                } finally {
+                  setPending(false);
+                }
+              }}
+            >
+              Validasi revisi tersimpan
+            </ActionButton>
+          )}
           {report && (
             <div className="space-y-3 rounded-md border border-line p-4" role="status">
               <p className="text-sm font-semibold">
@@ -367,21 +454,17 @@ function EditorForm({ id, definition }: { id: string; definition?: MigrationDefi
               </ul>
             </div>
           )}
-          {report?.valid && !dirty && !conflict && (
-            <div className="flex flex-wrap gap-3">
-              {(["APPLY", "ROLLBACK", "FORWARD"] as const)
-                .filter(
-                  (direction) =>
-                    definition.capabilities[
-                      `request_${direction.toLowerCase()}` as
-                        "request_apply" | "request_rollback" | "request_forward"
-                    ] && !(direction === "ROLLBACK" && definition.is_irreversible),
-                )
-                .map((direction) => (
+          {(report?.valid || definition.state === "LOCKED") &&
+            !dirty &&
+            !conflict &&
+            !history.isError &&
+            !history.isFetching && (
+              <div className="flex flex-wrap gap-3">
+                {directions.map((direction) => (
                   <MutationDialog
                     key={direction}
                     title={`Ajukan ${directionLabels[direction]}`}
-                    description={`Ajukan v${definition.version}, revisi ${definition.revision_id}, mode ${definition.mode}. Posisi aktif yang ditinjau: ${definition.expected_active_head || "awal"}. SQL asli akan ditinjau seluruh leader sebelum dapat masuk antrean.`}
+                    description={`Ajukan v${definition.version}, revisi ${definition.revision_id}, mode ${definition.mode}. Posisi aktif yang ditinjau: ${head?.execution_id || "awal"}. Server memvalidasi SQL asli dan seluruh leader harus meninjau sebelum dapat masuk antrean.`}
                     trigger={
                       <Button variant="secondary">
                         Ajukan {directionLabels[direction]} untuk review
@@ -391,12 +474,10 @@ function EditorForm({ id, definition }: { id: string; definition?: MigrationDefi
                     onSubmit={async () => {
                       const request = await migrations.requestOperation(id, {
                         migration_id: definition.id,
-                        revision_id: definition.revision_id,
+                        revision: definition.revision,
                         direction,
-                        expected_active_head: definition.expected_active_head,
-                        ...(direction === "ROLLBACK"
-                          ? { origin_execution_id: definition.active_execution_id }
-                          : {}),
+                        expected_head: head!.execution_id,
+                        ...(direction === "FORWARD" ? { origin_execution_id: origin } : {}),
                       });
                       if (!request.id)
                         throw new ApiError("Respons review tidak valid.", 200, "INVALID_RESPONSE");
@@ -404,8 +485,8 @@ function EditorForm({ id, definition }: { id: string; definition?: MigrationDefi
                     }}
                   />
                 ))}
-            </div>
-          )}
+              </div>
+            )}
         </section>
       )}
     </div>
