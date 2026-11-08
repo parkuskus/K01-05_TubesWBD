@@ -21,7 +21,7 @@ Dibuat untuk Tugas Besar Milestone 1 IF3110 Pengembangan Aplikasi Berbasis Web.
 - **Database Schema & Data Viewer**
   Jelajahi schema, daftar tabel, detail kolom, constraint, index, serta isi tabel secara read-only dengan pagination.
 - **SQL Migration Management**
-  Buat draft migration, tinjau SQL sebelum eksekusi, dan jalankan migration secara transaksional (`COMMIT` untuk `APPLIED`, `ROLLBACK` untuk `FAILED`) dengan urutan versi linear yang dicatat pada `if3110_platform.migration_history`.
+  Riwayat M1 tetap dapat dibaca, tetapi route HTML M1 untuk membuat, mengedit, atau menjalankan migration telah dinonaktifkan. Semua perubahan baru harus melalui workflow M2 dengan approval dan execution queue.
 - **Schema Diff & Auto-Draft Migration (Bonus)**
   Bandingkan dua schema PostgreSQL dan hasilkan draft SQL migration secara otomatis dari perbedaannya.
 
@@ -117,11 +117,27 @@ web/static/          File CSS statis
 | `GET /admin/groups`, `GET /admin/groups/{id}` | Platform Admin | Kelola grup, anggota grup, dan hak akses database |
 | `GET /databases`, `GET /databases/{id}/edit` | Platform Admin | Daftar koneksi database target, tambah, uji, dan edit koneksi |
 | `GET /databases/{id}` | `View Only` / `View + Edit` | Lihat schema, struktur tabel, dan isi data (read-only) |
-| `GET /databases/{id}/schemas/diff` | `View Only` / `View + Edit` | Bandingkan dua schema dan buat draft migration (membutuhkan `View + Edit` untuk membuat draft) |
+| `GET /databases/{id}/schemas/diff` | `View Only` / `View + Edit` | Pratinjau perbedaan dua schema; tidak membuat draft atau mengeksekusi SQL |
 | `GET /databases/{id}/migrations` | `View Only` / `View + Edit` | Riwayat dan detail versi SQL migration |
-| `GET /databases/{id}/migrations/new` | `View + Edit` | Buat, edit, tinjau, dan jalankan SQL migration |
+| `GET /databases/{id}/migrations/{version}` | `View Only` / `View + Edit` | Baca detail bukti history M1 (read-only) |
 
 > **Catatan akses**: Platform Admin mengelola pengguna, grup, dan daftar koneksi database, tetapi tidak otomatis bisa melihat isi database target kecuali akunnya tergabung ke dalam grup yang memiliki akses ke database tersebut. Jika seorang pengguna tergabung di beberapa grup, hak akses tertinggi (`View + Edit` > `View Only`) yang berlaku.
+
+### Cutover M1 → M2
+
+Hentikan semua penulis/eksekutor M1 dan pastikan backup target dapat dipulihkan sebelum cutover. Jalankan dry-run terlebih dahulu; perintah ini tidak mengeksekusi SQL M1:
+
+```sh
+go run ./cmd/import-m1 --database-id 12
+```
+
+Tinjau jumlah APPLIED/DRAFT/FAILED dan selesaikan inkonsistensi pada sumber sebelum melanjutkan. Apply memerlukan opt-in eksplisit serta ID akun platform admin:
+
+```sh
+go run ./cmd/import-m1 --database-id 12 --actor-id 1 --apply
+```
+
+Import aman diulang. APPLIED menjadi baseline M2 immutable dengan execution ID sintetis deterministik; DRAFT/FAILED menjadi draft M2 dan detail status/error/aktor/timestamp asal tersimpan sebagai provenance. Import tidak mengubah atau menghapus `if3110_platform.migration_history` dan tidak menjalankan ulang SQL M1. Terapkan migrasi platform terlebih dahulu menggunakan `go run ./cmd/migrate`.
 
 ### API JSON database (M2-A03)
 

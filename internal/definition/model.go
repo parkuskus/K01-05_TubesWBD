@@ -94,3 +94,8 @@ func checksum(dbID contracts.DatabaseID, connectionRevision int64, in Input) str
 	data, _ := json.Marshal([]any{dbID, connectionRevision, in.Title, in.UpSQL, in.DownSQL, in.Irreversible, in.Reason, in.Mode, json.RawMessage(in.BatchPlan), in.Notes})
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
+
+// ChecksumFor returns the canonical checksum used by stored migration revisions.
+func ChecksumFor(dbID contracts.DatabaseID, connectionRevision int64, in Input) string {
+	return checksum(dbID, connectionRevision, in)
+}

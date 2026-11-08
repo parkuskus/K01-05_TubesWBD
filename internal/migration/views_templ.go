@@ -289,7 +289,7 @@ func historyContent(data HistoryPageData) templ.Component {
 					return templ_7745c5c3_Err
 				}
 			} else {
-				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 18, "<p>Anda memiliki akses baca (View Only). Pembuatan dan eksekusi migration memerlukan akses View + Edit melalui grup.</p>")
+				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 18, "<p>Riwayat M1 ini hanya-baca. Migration baru harus melalui workflow M2.</p>")
 				if templ_7745c5c3_Err != nil {
 					return templ_7745c5c3_Err
 				}

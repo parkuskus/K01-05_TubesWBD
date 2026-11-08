@@ -93,13 +93,13 @@ func New(config Config) (http.Handler, error) {
 	}
 
 	if config.Migrations != nil {
-		if err := migration.RegisterRoutes(mux, config.Migrations, config.Sessions.RequireSession); err != nil {
+		if err := migration.RegisterReadOnlyRoutes(mux, config.Migrations, config.Sessions.RequireSession); err != nil {
 			return nil, err
 		}
 	}
 
 	if config.Databases != nil {
-		databaseHandler, err := database.NewHandler(config.Databases, ui.Layout, config.Migrations)
+		databaseHandler, err := database.NewHandler(config.Databases, ui.Layout)
 		if err != nil {
 			return nil, err
 		}
