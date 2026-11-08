@@ -69,6 +69,10 @@ export function ResourceError({ error, retry }: { error: unknown; retry: () => u
 
 export function mutationMessage(error: unknown) {
   if (error instanceof ApiError) {
+    if (error.code === "MISSING_GROUP_LEADER")
+      return "Tetapkan leader untuk setiap grup yang memiliki akses database sebelum mengajukan review.";
+    if (error.code === "PLAN_REJECTED")
+      return "Kondisi target berubah atau urutan operasi tidak diizinkan. Periksa history dan pemulihan database.";
     if (["APPROVAL_STALE", "STALE_APPROVAL"].includes(error.code))
       return "Approval kedaluwarsa karena revisi atau kebijakan berubah. Muat ulang dan ajukan review baru.";
     if (["HEAD_MISMATCH", "EXPECTED_HEAD_CONFLICT"].includes(error.code))

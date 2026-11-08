@@ -138,7 +138,7 @@ function JobRecovery({ item, disabled }: { item: Job; disabled: boolean }) {
           : item.status === "PARTIALLY_REVERTED"
             ? "Sebagian batch sudah dibatalkan. Lanjutkan kompensasi dari checkpoint; perubahan yang sudah dibatalkan tidak diulang."
             : item.status === "PARTIAL"
-              ? "Sebagian batch sudah committed. Migration lain pada database ini ditahan sampai eksekusi dilanjutkan atau dikompensasi."
+              ? "Sebagian batch job ini sudah committed. Pemulihan memakai checkpoint asli; periksa history dan job pemulihan untuk posisi database terbaru."
               : "Periksa penyebab job tertahan atau gagal dan tindakan pemulihan yang tersedia."}
       </p>
       {item.status !== "UNKNOWN" && (
@@ -178,8 +178,11 @@ function JobRecovery({ item, disabled }: { item: Job; disabled: boolean }) {
                 submitLabel="Ajukan review pemulihan"
                 onSubmit={async () => {
                   const request = await migrationApi(api).requestOperation(item.database_id, {
+                    migration_id: item.migration_id,
+                    revision: item.revision,
+                    expected_head: item.expected_head,
                     direction: action.direction,
-                    origin_execution_id: item.execution_id,
+                    origin_execution_id: item.origin_execution_id,
                   });
                   if (!request.id)
                     throw new ApiError("Respons review tidak valid.", 200, "INVALID_RESPONSE");

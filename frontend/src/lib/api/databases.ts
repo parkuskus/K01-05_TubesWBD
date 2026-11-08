@@ -127,10 +127,6 @@ export function databaseApi(api: ApiClient) {
           signal,
         )
       ).diff,
-    createDiffDraft: (
-      id: string,
-      input: { reference_schema: string; target_schema: string; title: string },
-    ) => api.request<{ migration_id: string }>(`${path(id)}/diff-drafts`, json("POST", input)),
   };
 }
 

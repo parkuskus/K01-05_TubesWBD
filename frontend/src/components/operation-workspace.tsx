@@ -11,12 +11,13 @@ import { Button, buttonStyles } from "@/components/ui/button";
 import { Badge, LoadingState } from "@/components/ui/primitives";
 import { DetailRow, PageHeading, TableViewport } from "@/components/workspace-ui";
 import { migrationApi } from "@/lib/api/migrations";
+import { databaseApi } from "@/lib/api/databases";
 import { ApiError } from "@/lib/api/client";
 import { resourceID } from "@/lib/api/resources";
 import { directionLabels, formatTime, pollInterval } from "@/lib/migrations";
 
 export function OperationWorkspace({ id }: { id: string }) {
-  const { api } = useAuth();
+  const { api, user } = useAuth();
   const router = useRouter();
   const migrations = migrationApi(api);
   const [uncertain, setUncertain] = useState(false);
@@ -27,6 +28,11 @@ export function OperationWorkspace({ id }: { id: string }) {
       pollInterval(query.state.data?.status, query.state.error, query.state.fetchFailureCount),
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
+  });
+  const database = useQuery({
+    queryKey: ["databases", request.data?.database_id],
+    queryFn: ({ signal }) => databaseApi(api).database(request.data!.database_id, signal),
+    enabled: !!request.data,
   });
   if (request.isPending) return <LoadingState />;
   if (
@@ -114,7 +120,7 @@ export function OperationWorkspace({ id }: { id: string }) {
                     </Badge>
                   </td>
                   <td>
-                    {group.can_approve &&
+                    {group.leader_id === user?.id &&
                       group.leader_id &&
                       item.status === "PENDING_REVIEW" &&
                       group.status === "PENDING" && (
@@ -161,7 +167,8 @@ export function OperationWorkspace({ id }: { id: string }) {
           </Link>
         ) : (
           item.status === "APPROVED" &&
-          item.capabilities.enqueue &&
+          item.created_by === user?.id &&
+          database.data?.capabilities.create_migration &&
           !uncertain && (
             <MutationDialog
               title="Masukkan ke antrean"
