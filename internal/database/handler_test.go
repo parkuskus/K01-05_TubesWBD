@@ -219,7 +219,6 @@ func (v stubViewer) Diff(context.Context, contracts.UserID, contracts.DatabaseID
 func TestSchemaDiffHTTPNavigationAccessAndEscaping(t *testing.T) {
 	h, handler, _ := testHandlers(t)
 	seedViewer(t, h)
-	h.drafts = &capturedDraft{}
 	h.viewer = stubViewer{diff: SchemaDiff{ReferenceSchema: "desired", TargetSchema: "live", Changes: []SchemaChange{{Kind: "column", Action: "add", Name: "<script>bad</script>", Table: "items", SQL: "ALTER TABLE live.items ADD COLUMN name text", Risk: RiskReview}}, SQL: "ALTER TABLE live.items ADD COLUMN name text;"}}
 	path := "/databases/1/schemas/diff?reference=desired&target=live"
 	for _, actor := range []string{"viewer", "editor"} {
@@ -228,8 +227,8 @@ func TestSchemaDiffHTTPNavigationAccessAndEscaping(t *testing.T) {
 		if w.Code != 200 || !strings.Contains(body, "Bandingkan schema") || !strings.Contains(body, "&lt;script&gt;bad&lt;/script&gt;") || strings.Contains(body, "<script>") {
 			t.Fatalf("diff GET %s: %d, escaped=%t", actor, w.Code, !strings.Contains(body, "<script>"))
 		}
-		if strings.Contains(body, "Buat draft migration") != (actor == "editor") {
-			t.Fatalf("draft action visibility for %s", actor)
+		if strings.Contains(body, "Buat draft migration") {
+			t.Fatalf("legacy draft action visible for %s", actor)
 		}
 	}
 	if w := requestPage(handler, "/databases/1/schemas", "viewer"); w.Code != 200 || !strings.Contains(w.Body.String(), `/databases/1/schemas/diff`) {
@@ -264,7 +263,6 @@ func TestSchemaDiffHTTPRejectsInvalidChoicesAndEmptyDiff(t *testing.T) {
 func TestSchemaDiffDestructiveChangeWarnsBeforeDraft(t *testing.T) {
 	h, handler, _ := testHandlers(t)
 	seedViewer(t, h)
-	h.drafts = &capturedDraft{}
 	h.viewer = stubViewer{diff: SchemaDiff{Changes: []SchemaChange{{Kind: "column", Action: "drop", Name: "secret", Table: "items", Risk: RiskDestructive}}, SQL: `ALTER TABLE "live"."items" DROP COLUMN "secret";`}}
 	w := requestPage(handler, "/databases/1/schemas/diff?reference=desired&target=live", "editor")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `role="alert"`) || !strings.Contains(w.Body.String(), "Perubahan destruktif") || !strings.Contains(w.Body.String(), "secret") {
@@ -370,8 +368,8 @@ func TestViewerNavigationReflectsCurrentAccess(t *testing.T) {
 				if !strings.Contains(body, `href="/databases/1/migrations"`) || !strings.Contains(body, `aria-label="Jejak navigasi"`) {
 					t.Fatal("missing contextual navigation")
 				}
-				if strings.Contains(body, `href="/databases/1/migrations/new"`) != (user == "editor") {
-					t.Fatal("incorrect create-migration visibility")
+				if strings.Contains(body, `href="/databases/1/migrations/new"`) {
+					t.Fatal("legacy create-migration link should not be visible")
 				}
 			}
 		}

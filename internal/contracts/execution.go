@@ -284,3 +284,8 @@ type CommitEvidenceReader interface {
 	ListCommitHistory(ctx context.Context, databaseID DatabaseID) ([]CommitHistoryEvent, error)
 	BatchProgress(ctx context.Context, databaseID DatabaseID, executionID ExecutionID) (BatchCheckpointState, error)
 }
+
+// CommitHistoryPageReader reads bounded committed history after a stable timeline cursor.
+type CommitHistoryPageReader interface {
+	ListCommitHistoryPage(ctx context.Context, databaseID DatabaseID, afterTime time.Time, afterRecordID string, limit int, hideRollback bool) ([]CommitHistoryEvent, error)
+}

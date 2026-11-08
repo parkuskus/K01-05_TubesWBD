@@ -113,9 +113,18 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure migration approvals: %w", err)
 	}
-	approvalAPI, err := api.NewApprovalHandler(approvals, sessions, targetEvidence, jobs.NewPostgresJobStore(db).AsContractPublisher())
+	jobStore := jobs.NewPostgresJobStore(db)
+	approvalAPI, err := api.NewApprovalHandler(approvals, sessions, targetEvidence, jobStore.AsContractPublisher())
 	if err != nil {
 		return fmt.Errorf("configure approval API: %w", err)
+	}
+	jobAPI, err := api.NewJobHandler(jobStore.AsContractReader(), platformService, sessions)
+	if err != nil {
+		return fmt.Errorf("configure job API: %w", err)
+	}
+	historyAPI, err := api.NewHistoryHandler(targetEvidence, jobStore, platformService, sessions)
+	if err != nil {
+		return fmt.Errorf("configure history API: %w", err)
 	}
 	apiRoutes := http.NewServeMux()
 	apiRoutes.Handle("/api/v1/users", platformAPI)
@@ -130,6 +139,8 @@ func run() error {
 	apiRoutes.Handle("/api/v1/databases/{id}/migrations/", definitionAPI)
 	apiRoutes.Handle("/api/v1/databases/{id}/operation-requests", approvalAPI)
 	apiRoutes.Handle("/api/v1/operation-requests/", approvalAPI)
+	apiRoutes.Handle("/api/v1/jobs/", jobAPI)
+	apiRoutes.Handle("GET /api/v1/databases/{id}/history", historyAPI)
 	apiRoutes.Handle("/api/", apiHandler)
 	handler, err := web.New(web.Config{
 		Authenticator:   authenticator,

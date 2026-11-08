@@ -154,6 +154,9 @@ func TestEnsureTargetSchemaV2CreatesLedgerTablesAndPreservesM1History(t *testing
 	if strings.Contains(lowerDDL, "drop table") || strings.Contains(lowerDDL, "alter table if3110_platform.migration_history") {
 		t.Fatal("ensureTargetSchemaV2SQL must never drop or alter M1 if3110_platform.migration_history")
 	}
+	if !strings.Contains(lowerDDL, "migration_history_v2_timeline_idx") {
+		t.Fatal("target history paging requires its committed-time and stable-ID index")
+	}
 
 	backend := &fakeTargetSchemaBackend{}
 	db := sql.OpenDB(fakeTargetSchemaConnector{backend: backend})
@@ -254,4 +257,3 @@ func TestReadActiveHeadAndLookupCommitProofAreStrictlyReadOnlyOnMissingSchema(t 
 		t.Fatalf("unexpected proof: %+v", proof)
 	}
 }
-

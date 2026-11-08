@@ -103,17 +103,17 @@ type JobSummary struct {
 
 // JobAttemptSummary records a single execution attempt (including failures and retries) for a job.
 type JobAttemptSummary struct {
-	AttemptID    AttemptID
-	JobID        JobID
-	ExecutionID  ExecutionID
-	AttemptNo    int
-	WorkerID     string
-	Status       AttemptStatus
-	ExecutedSQL  string
-	ErrorCode    string
-	ErrorMessage string
-	StartedAt    time.Time
-	FinishedAt   *time.Time
+	AttemptID    AttemptID     `json:"attempt_id"`
+	JobID        JobID         `json:"job_id"`
+	ExecutionID  ExecutionID   `json:"execution_id"`
+	AttemptNo    int           `json:"attempt_no"`
+	WorkerID     string        `json:"worker_id"`
+	Status       AttemptStatus `json:"status"`
+	ExecutedSQL  string        `json:"executed_sql,omitempty"`
+	ErrorCode    string        `json:"error_code,omitempty"`
+	ErrorMessage string        `json:"error_message,omitempty"`
+	StartedAt    time.Time     `json:"started_at"`
+	FinishedAt   *time.Time    `json:"finished_at,omitempty"`
 }
 
 // JobPublisher atomically enqueues an approved operation request into the durable queue.
@@ -126,4 +126,9 @@ type JobReader interface {
 	GetJob(ctx context.Context, jobID JobID) (JobSummary, error)
 	ListJobAttempts(ctx context.Context, jobID JobID) ([]JobAttemptSummary, error)
 	ListDatabaseAttempts(ctx context.Context, databaseID DatabaseID) ([]JobAttemptSummary, error)
+}
+
+// DatabaseAttemptPageReader reads a bounded attempt page after a stable timeline cursor.
+type DatabaseAttemptPageReader interface {
+	ListDatabaseAttemptsPage(ctx context.Context, databaseID DatabaseID, afterTime time.Time, afterRecordID string, limit int) ([]JobAttemptSummary, error)
 }

@@ -502,9 +502,6 @@ templ viewerNavigation(nav pageNavigation) {
 		</div>
 		<div class="db-actions">
 			<a href={ templ.URL(viewerURL(nav.Database.ID, "migrations", "", "", 0)) }>Riwayat migration</a>
-			if nav.Database.Level == contracts.AccessViewEdit {
-				<a href={ templ.URL(viewerURL(nav.Database.ID, "migrations/new", "", "", 0)) }>Buat migration</a>
-			}
 		</div>
 	</div>
 }
