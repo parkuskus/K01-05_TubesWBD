@@ -20,6 +20,27 @@ func TestValidateRowsAcceptsContiguousAppliedHistoryAndUnresolvedTail(t *testing
 	}
 }
 
+func TestDedicatedTestURLAcceptsCIProvisionedDatabasesOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		dsn  string
+		want bool
+	}{
+		{"platform test", "postgres://user:pass@localhost/platform_test?sslmode=disable", true},
+		{"target test", "postgres://user:pass@localhost/target_test?sslmode=disable", true},
+		{"CI target A", "postgres://user:pass@localhost/target_test_a?sslmode=disable", true},
+		{"CI target B", "postgres://user:pass@localhost/target_test_b?sslmode=disable", true},
+		{"production name", "postgres://user:pass@localhost/platform?sslmode=disable", false},
+		{"malformed", "://bad", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := dedicatedTestURL(tc.dsn); got != tc.want {
+				t.Fatalf("dedicatedTestURL(%q) = %t, want %t", tc.dsn, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestValidateRowsRejectsAppliedGapAndNonAppliedPredecessor(t *testing.T) {
 	now := time.Now().UTC()
 	for name, rows := range map[string][]Row{

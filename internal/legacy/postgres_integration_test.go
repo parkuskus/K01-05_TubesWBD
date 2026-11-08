@@ -158,7 +158,7 @@ func TestPostgresLegacyImportIsDryRunByDefaultAndIdempotent(t *testing.T) {
 
 func dedicatedTestURL(dsn string) bool {
 	u, err := url.Parse(dsn)
-	return err == nil && (u.Path == "/platform_test" || u.Path == "/target_test")
+	return err == nil && (u.Path == "/platform_test" || u.Path == "/target_test" || u.Path == "/target_test_a" || u.Path == "/target_test_b")
 }
 
 func openIsolatedDatabase(t *testing.T, dsn, prefix string) *sql.DB {
