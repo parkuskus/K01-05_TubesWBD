@@ -135,16 +135,29 @@ func TestPostgresEndToEndWebFlow(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	var existingHistory sql.NullString
-	if err := targetDB.QueryRowContext(ctx, `SELECT to_regnamespace('if3110_platform')::text`).Scan(&existingHistory); err != nil {
+	var existingHistory bool
+	if err := targetDB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname='if3110_platform')`).Scan(&existingHistory); err != nil {
 		t.Fatal(err)
 	}
-	if existingHistory.Valid {
+	if existingHistory {
 		t.Skip("target database already contains if3110_platform schema; refusing to modify it")
 	}
+	targetSchemaCreated := false
 	t.Cleanup(func() {
-		_, _ = targetDB.ExecContext(context.Background(), `DROP SCHEMA IF EXISTS if3110_platform CASCADE`)
+		if targetSchemaCreated {
+			if _, err := targetDB.ExecContext(context.Background(), `DROP SCHEMA if3110_platform CASCADE`); err != nil {
+				t.Error("could not clean test-owned M1 fixture")
+			}
+		}
 	})
+	targetSchemaCreated = true
+	if err := migration.EnsureSchema(ctx, targetDB); err != nil {
+		t.Fatal(err)
+	}
+	legacySQL := "CREATE TABLE " + pgx.Identifier{targetSchema, "products"}.Sanitize() + " (id INT PRIMARY KEY, name TEXT NOT NULL);"
+	if _, err := targetDB.ExecContext(ctx, `INSERT INTO if3110_platform.migration_history(version,title,sql_text,status,created_by) VALUES(1,'legacy evidence',$1,'DRAFT','legacy-user')`, legacySQL); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := migrations.Apply(ctx, platformDB); err != nil {
 		t.Fatal(err)
@@ -293,250 +306,80 @@ func TestPostgresEndToEndWebFlow(t *testing.T) {
 		t.Fatalf("grant View + Edit to Editors status=%d", resp.Code)
 	}
 
-	// 3. Editor logs in, creates draft migration, executes it in target schema, and tests rollback on failure.
+	// 3. The editor can read M1 history, but every legacy write endpoint is closed.
 	editorClient := newTestClient(t, app)
 	editorLoginToken := editorClient.csrfFrom("/login")
 	if resp := editorClient.post("/login", url.Values{
-		"username":           {"editor_user"},
-		"password":           {"editor-secret-pass"},
-		"gorilla.csrf.Token": {editorLoginToken},
+		"username": {"editor_user"}, "password": {"editor-secret-pass"}, "gorilla.csrf.Token": {editorLoginToken},
 	}); resp.Code != http.StatusSeeOther {
 		t.Fatalf("editor login status=%d", resp.Code)
 	}
-	// Non-admin editor is forbidden from platform admin routes.
-	if resp := editorClient.get("/platform/users"); resp.Code != http.StatusForbidden {
-		t.Fatalf("editor GET /platform/users = %d, want 403", resp.Code)
+	legacyPath := "/databases/1/migrations"
+	history := editorClient.get(legacyPath)
+	if history.Code != http.StatusOK || !strings.Contains(history.Body.String(), "legacy evidence") || strings.Contains(history.Body.String(), "Buat Migration Baru") {
+		t.Fatalf("legacy history status=%d or not read-only", history.Code)
 	}
-
-	migNewToken := editorClient.csrfFrom("/databases/1/migrations/new")
-	qualifiedTable := pgx.Identifier{targetSchema, "products"}.Sanitize()
-	draftResp := editorClient.post("/databases/1/migrations", url.Values{
-		"title":              {"create products table"},
-		"sql_text":           {"CREATE TABLE " + qualifiedTable + " (id INT PRIMARY KEY, name TEXT NOT NULL); INSERT INTO " + qualifiedTable + " VALUES (1, 'Laptop');"},
-		"action":             {"draft"},
-		"gorilla.csrf.Token": {migNewToken},
-	})
-	if draftResp.Code != http.StatusSeeOther || draftResp.Header().Get("Location") != "/databases/1/migrations/1" {
-		t.Fatalf("create draft status=%d location=%q", draftResp.Code, draftResp.Header().Get("Location"))
-	}
-
-	execToken := editorClient.csrfFrom("/databases/1/migrations/1")
-	detailHTML := editorClient.get("/databases/1/migrations/1").Body.String()
-	const reviewField = `name="reviewed_draft" value="`
-	start := strings.Index(detailHTML, reviewField)
-	if start < 0 {
-		t.Fatal("draft review field missing from detail page")
-	}
-	review := strings.SplitN(detailHTML[start+len(reviewField):], `"`, 2)[0]
-	execResp := editorClient.post("/databases/1/migrations/1/execute", url.Values{
-		"confirm_execute":    {"true"},
-		"reviewed_draft":     {review},
-		"gorilla.csrf.Token": {execToken},
-	})
-	if execResp.Code != http.StatusSeeOther || execResp.Header().Get("Location") != "/databases/1/migrations/1" {
-		t.Fatalf("execute draft status=%d location=%q body=%s", execResp.Code, execResp.Header().Get("Location"), execResp.Body.String())
-	}
-
-	// Generated SQL must go through the same editable draft and reviewed execution path.
-	referenceSchema, destinationSchema := targetSchema+"_ref", targetSchema+"_dst"
-	refTable := pgx.Identifier{referenceSchema, "items"}.Sanitize()
-	dstTable := pgx.Identifier{destinationSchema, "items"}.Sanitize()
-	if _, err := targetDB.ExecContext(ctx, `CREATE SCHEMA `+pgx.Identifier{referenceSchema}.Sanitize()+`; CREATE SCHEMA `+pgx.Identifier{destinationSchema}.Sanitize()+`; CREATE TABLE `+refTable+` (id integer, label text); CREATE TABLE `+dstTable+` (id integer)`); err != nil {
-		t.Fatal("could not create disposable diff fixtures")
-	}
-	t.Cleanup(func() {
-		for _, schema := range []string{referenceSchema, destinationSchema} {
-			if _, err := targetDB.ExecContext(context.Background(), `DROP SCHEMA `+pgx.Identifier{schema}.Sanitize()+` CASCADE`); err != nil {
-				t.Error("could not remove disposable diff fixture")
-			}
+	editorCSRF := editorLoginToken
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, legacyPath + "/new"},
+		{http.MethodPost, legacyPath},
+		{http.MethodPost, legacyPath + "/1/edit"},
+		{http.MethodPost, legacyPath + "/1/execute"},
+		{http.MethodPost, "/databases/1/schemas/diff"},
+	} {
+		form := url.Values{"title": {"must not write"}, "sql_text": {"DROP TABLE products;"}, "action": {"run"}, "gorilla.csrf.Token": {editorCSRF}}
+		resp := httptest.NewRecorder()
+		if tc.method == http.MethodGet {
+			resp = editorClient.get(tc.path)
+		} else {
+			resp = editorClient.post(tc.path, form)
 		}
-	})
-	diffPath := "/databases/1/schemas/diff?reference=" + url.QueryEscape(referenceSchema) + "&target=" + url.QueryEscape(destinationSchema)
-	diffPage := editorClient.get(diffPath)
-	if diffPage.Code != http.StatusOK || !strings.Contains(diffPage.Body.String(), "Buat draft migration") || !strings.Contains(diffPage.Body.String(), "ADD COLUMN") {
-		t.Fatalf("editor diff page status=%d or missing candidate/draft action", diffPage.Code)
-	}
-	_, diffToken := extractCSRF(t, diffPage)
-	generated := editorClient.post("/databases/1/schemas/diff", url.Values{
-		"reference": {referenceSchema}, "target": {destinationSchema}, "gorilla.csrf.Token": {diffToken},
-	})
-	if generated.Code != http.StatusSeeOther || generated.Header().Get("Location") != "/databases/1/migrations/2" {
-		t.Fatalf("generated draft status=%d location=%q", generated.Code, generated.Header().Get("Location"))
-	}
-	generatedPath := generated.Header().Get("Location")
-	detail := editorClient.get(generatedPath)
-	if detail.Code != http.StatusOK || !strings.Contains(detail.Body.String(), "ADD COLUMN") || !strings.Contains(detail.Body.String(), "DRAFT") {
-		t.Fatalf("generated draft detail status=%d or SQL/status missing", detail.Code)
-	}
-	_, reviewToken := extractCSRF(t, detail)
-	reviewStart := strings.Index(detail.Body.String(), reviewField)
-	if reviewStart < 0 {
-		t.Fatal("generated draft review field missing")
-	}
-	oldReview := strings.SplitN(detail.Body.String()[reviewStart+len(reviewField):], `"`, 2)[0]
-	if resp := editorClient.post(generatedPath+"/execute", url.Values{
-		"reviewed_draft": {oldReview}, "gorilla.csrf.Token": {reviewToken},
-	}); resp.Code != http.StatusBadRequest {
-		t.Fatalf("generated draft without confirmation status=%d", resp.Code)
-	}
-	var columnCount int
-	countColumns := func() int {
-		t.Helper()
-		if err := targetDB.QueryRowContext(ctx, `SELECT count(*) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname='items' AND a.attname='label' AND a.attnum>0 AND NOT a.attisdropped`, destinationSchema).Scan(&columnCount); err != nil {
-			t.Fatal(err)
+		if resp.Code != http.StatusNotFound {
+			t.Fatalf("legacy mutation route %s %s = %d, want 404", tc.method, tc.path, resp.Code)
 		}
-		return columnCount
 	}
-	if countColumns() != 0 {
-		t.Fatal("diff GET/draft changed destination table")
+	var legacyCount int
+	var legacyStatus, storedSQL string
+	if err := targetDB.QueryRowContext(ctx, `SELECT count(*),min(status),min(sql_text) FROM if3110_platform.migration_history`).Scan(&legacyCount, &legacyStatus, &storedSQL); err != nil {
+		t.Fatal(err)
 	}
-	// A later version cannot overtake the generated draft.
-	newToken := editorClient.csrfFrom("/databases/1/migrations/new")
-	third := editorClient.post("/databases/1/migrations", url.Values{"title": {"later"}, "sql_text": {"SELECT 1;"}, "action": {"draft"}, "gorilla.csrf.Token": {newToken}})
-	if third.Code != http.StatusSeeOther || third.Header().Get("Location") != "/databases/1/migrations/3" {
-		t.Fatalf("later draft status=%d", third.Code)
+	if legacyCount != 1 || legacyStatus != "DRAFT" || storedSQL != legacySQL {
+		t.Fatalf("M1 history changed after denied writes: count=%d status=%q", legacyCount, legacyStatus)
 	}
-	thirdDetail := editorClient.get("/databases/1/migrations/3")
-	_, thirdToken := extractCSRF(t, thirdDetail)
-	thirdStart := strings.Index(thirdDetail.Body.String(), reviewField)
-	if thirdStart < 0 {
-		t.Fatal("later draft review field missing")
-	}
-	thirdReview := strings.SplitN(thirdDetail.Body.String()[thirdStart+len(reviewField):], `"`, 2)[0]
-	if resp := editorClient.post("/databases/1/migrations/3/execute", url.Values{"confirm_execute": {"true"}, "reviewed_draft": {thirdReview}, "gorilla.csrf.Token": {thirdToken}}); resp.Code != http.StatusConflict {
-		t.Fatalf("out-of-order execution status=%d", resp.Code)
-	}
-	// Editing after review makes the original hash stale, even if SQL is otherwise executable.
-	update := editorClient.post(generatedPath+"/edit", url.Values{"title": {"reviewed schema diff"}, "sql_text": {"ALTER TABLE " + dstTable + " ADD COLUMN label text;"}, "gorilla.csrf.Token": {reviewToken}})
-	if update.Code != http.StatusSeeOther {
-		t.Fatalf("generated draft edit status=%d", update.Code)
-	}
-	if resp := editorClient.post(generatedPath+"/execute", url.Values{"confirm_execute": {"true"}, "reviewed_draft": {oldReview}, "gorilla.csrf.Token": {reviewToken}}); resp.Code != http.StatusConflict {
-		t.Fatalf("stale review status=%d", resp.Code)
-	}
-	if countColumns() != 0 {
-		t.Fatal("stale review changed destination table")
-	}
-	detail = editorClient.get(generatedPath)
-	_, reviewToken = extractCSRF(t, detail)
-	reviewStart = strings.Index(detail.Body.String(), reviewField)
-	if reviewStart < 0 {
-		t.Fatal("edited draft review field missing")
-	}
-	newReview := strings.SplitN(detail.Body.String()[reviewStart+len(reviewField):], `"`, 2)[0]
-	if resp := editorClient.post(generatedPath+"/execute", url.Values{"confirm_execute": {"true"}, "reviewed_draft": {newReview}, "gorilla.csrf.Token": {reviewToken}}); resp.Code != http.StatusSeeOther {
-		t.Fatalf("generated migration execution status=%d", resp.Code)
-	}
-	if countColumns() != 1 {
-		t.Fatal("generated migration did not change destination table")
-	}
-	if detail = editorClient.get(generatedPath); detail.Code != http.StatusOK || !strings.Contains(detail.Body.String(), "APPLIED") || !strings.Contains(detail.Body.String(), "Dieksekusi oleh:") || !strings.Contains(detail.Body.String(), "Waktu eksekusi:") {
-		t.Fatalf("generated migration history status=%d", detail.Code)
-	}
-	if resp := editorClient.post("/databases/1/migrations/3/execute", url.Values{"confirm_execute": {"true"}, "reviewed_draft": {thirdReview}, "gorilla.csrf.Token": {thirdToken}}); resp.Code != http.StatusSeeOther {
-		t.Fatalf("later migration execution status=%d", resp.Code)
+	var productsExists bool
+	if err := targetDB.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, pgx.Identifier{targetSchema, "products"}.Sanitize()).Scan(&productsExists); err != nil || productsExists {
+		t.Fatalf("legacy SQL executed: products exists=%t err=%v", productsExists, err)
 	}
 
-	// A generated draft edited to fail must roll back both DDL and earlier DML.
-	if _, err := targetDB.ExecContext(ctx, `ALTER TABLE `+refTable+` ADD COLUMN note text`); err != nil {
-		t.Fatal("could not extend disposable reference table")
-	}
-	failDiff := editorClient.get(diffPath)
-	_, failToken := extractCSRF(t, failDiff)
-	failDraft := editorClient.post("/databases/1/schemas/diff", url.Values{
-		"reference": {referenceSchema}, "target": {destinationSchema}, "gorilla.csrf.Token": {failToken},
-	})
-	if failDraft.Code != http.StatusSeeOther || failDraft.Header().Get("Location") != "/databases/1/migrations/4" {
-		t.Fatalf("failing generated draft status=%d location=%q", failDraft.Code, failDraft.Header().Get("Location"))
-	}
-	failPath := failDraft.Header().Get("Location")
-	failToken = editorClient.csrfFrom(failPath)
-	if resp := editorClient.post(failPath+"/edit", url.Values{
-		"title":              {"broken generated migration"},
-		"sql_text":           {"ALTER TABLE " + dstTable + " ADD COLUMN note text; INSERT INTO " + qualifiedTable + " VALUES (2, 'ShouldRollback'); SELECT * FROM non_existent_table_xyz;"},
-		"gorilla.csrf.Token": {failToken},
-	}); resp.Code != http.StatusSeeOther {
-		t.Fatalf("edit failing generated draft status=%d", resp.Code)
-	}
-	failDetail := editorClient.get(failPath)
-	_, failToken = extractCSRF(t, failDetail)
-	failStart := strings.Index(failDetail.Body.String(), reviewField)
-	if failStart < 0 {
-		t.Fatal("failing draft review field missing")
-	}
-	failReview := strings.SplitN(failDetail.Body.String()[failStart+len(reviewField):], `"`, 2)[0]
-	failResp := editorClient.post(failPath+"/execute", url.Values{
-		"confirm_execute": {"true"}, "reviewed_draft": {failReview}, "gorilla.csrf.Token": {failToken},
-	})
-	if failResp.Code != http.StatusUnprocessableEntity || !strings.Contains(failResp.Body.String(), "FAILED") {
-		t.Fatalf("failing migration status=%d", failResp.Code)
-	}
-	if err := targetDB.QueryRowContext(ctx, `SELECT count(*) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname='items' AND a.attname='note' AND a.attnum>0 AND NOT a.attisdropped`, destinationSchema).Scan(&columnCount); err != nil || columnCount != 0 {
-		t.Fatalf("failed generated SQL did not roll back DDL: count=%d err=%v", columnCount, err)
-	}
-
-	// 4. Viewer logs in, browses schema/tables/structure/data and migration history, but cannot create or run migrations.
+	// 4. A viewer can still read M1 history, but has no legacy write route either.
 	viewerClient := newTestClient(t, app)
 	viewerLoginToken := viewerClient.csrfFrom("/login")
 	if resp := viewerClient.post("/login", url.Values{
-		"username":           {"viewer_user"},
-		"password":           {"viewer-secret-pass"},
-		"gorilla.csrf.Token": {viewerLoginToken},
+		"username": {"viewer_user"}, "password": {"viewer-secret-pass"}, "gorilla.csrf.Token": {viewerLoginToken},
 	}); resp.Code != http.StatusSeeOther {
 		t.Fatalf("viewer login status=%d", resp.Code)
 	}
-
-	dbListResp := viewerClient.get("/databases/")
-	if dbListResp.Code != http.StatusOK || !strings.Contains(dbListResp.Body.String(), "Inventory Target") || !strings.Contains(dbListResp.Body.String(), "View Only") {
-		t.Fatalf("viewer /databases/ status=%d body=%s", dbListResp.Code, dbListResp.Body.String())
+	viewerHistory := viewerClient.get(legacyPath)
+	if viewerHistory.Code != http.StatusOK || !strings.Contains(viewerHistory.Body.String(), "legacy evidence") {
+		t.Fatalf("viewer legacy history status=%d", viewerHistory.Code)
 	}
-	dataResp := viewerClient.get("/databases/1/data?schema=" + url.QueryEscape(targetSchema) + "&table=products&page=1")
-	if dataResp.Code != http.StatusOK || !strings.Contains(dataResp.Body.String(), "Laptop") || strings.Contains(dataResp.Body.String(), "ShouldRollback") {
-		t.Fatalf("viewer data page status=%d body=%s", dataResp.Code, dataResp.Body.String())
-	}
-	historyResp := viewerClient.get("/databases/1/migrations")
-	if historyResp.Code != http.StatusOK || !strings.Contains(historyResp.Body.String(), "create products table") || !strings.Contains(historyResp.Body.String(), "broken generated migration") {
-		t.Fatalf("viewer migration history status=%d body=%s", historyResp.Code, historyResp.Body.String())
-	}
-	if resp := viewerClient.get("/databases/1/migrations/new"); resp.Code != http.StatusForbidden {
-		t.Fatalf("view-only GET /databases/1/migrations/new = %d, want 403", resp.Code)
-	}
-	viewerDiff := viewerClient.get(diffPath)
-	if viewerDiff.Code != http.StatusOK || strings.Contains(viewerDiff.Body.String(), "Buat draft migration") {
-		t.Fatalf("view-only diff status=%d or exposes draft action", viewerDiff.Code)
-	}
-	viewerDiffToken := viewerClient.csrfFrom("/")
-	if resp := viewerClient.post("/databases/1/schemas/diff", url.Values{
-		"reference": {referenceSchema}, "target": {destinationSchema}, "gorilla.csrf.Token": {viewerDiffToken},
-	}); resp.Code != http.StatusForbidden {
-		t.Fatalf("view-only diff draft status=%d", resp.Code)
-	}
-	viewerCSRF := viewerClient.csrfFrom("/")
-	if resp := viewerClient.post("/databases/1/migrations", url.Values{
-		"title":              {"unauthorized"},
-		"sql_text":           {"SELECT 1;"},
-		"action":             {"run"},
-		"confirm_execute":    {"true"},
-		"gorilla.csrf.Token": {viewerCSRF},
-	}); resp.Code != http.StatusForbidden {
-		t.Fatalf("view-only POST /databases/1/migrations = %d, want 403", resp.Code)
+	viewerCSRF := viewerLoginToken
+	if resp := viewerClient.post(legacyPath, url.Values{"title": {"unauthorized"}, "sql_text": {"SELECT 1"}, "gorilla.csrf.Token": {viewerCSRF}}); resp.Code != http.StatusNotFound {
+		t.Fatalf("viewer M1 create route status=%d, want 404", resp.Code)
 	}
 
-	// 5. Admin revokes Viewers grant -> the viewer's session is immediately invalidated.
+	// 5. Revoking the viewer grant invalidates the existing session.
 	revokeToken := adminClient.csrfFrom("/platform/groups/1")
 	if resp := adminClient.post("/platform/groups/1/grants", url.Values{
-		"database_id":        {"1"},
-		"level":              {"0"},
-		"confirm":            {"true"},
-		"gorilla.csrf.Token": {revokeToken},
+		"database_id": {"1"}, "level": {"0"}, "confirm": {"true"}, "gorilla.csrf.Token": {revokeToken},
 	}); resp.Code != http.StatusSeeOther {
-		t.Fatalf("revoke grant status=%d", resp.Code)
+		t.Fatalf("revoke viewer grant status=%d", resp.Code)
 	}
-	if resp := viewerClient.get("/databases/1/data?schema=" + url.QueryEscape(targetSchema) + "&table=products&page=1"); resp.Code != http.StatusUnauthorized {
-		t.Fatalf("revoked viewer GET data = %d, want 401", resp.Code)
+	if resp := viewerClient.get(legacyPath); resp.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked viewer GET history = %d, want 401", resp.Code)
 	}
 
-	// 6. Logout an active editor session -> home redirects to login.
+	// 6. Logout still invalidates an active editor session.
 	logoutToken := editorClient.csrfFrom("/")
 	if resp := editorClient.post("/logout", url.Values{"gorilla.csrf.Token": {logoutToken}}); resp.Code != http.StatusSeeOther {
 		t.Fatalf("editor logout status=%d", resp.Code)
@@ -544,32 +387,7 @@ func TestPostgresEndToEndWebFlow(t *testing.T) {
 	if resp := editorClient.get("/"); resp.Code != http.StatusSeeOther || resp.Header().Get("Location") != "/login" {
 		t.Fatalf("logged-out GET / = %d location %q, want 303 to /login", resp.Code, resp.Header().Get("Location"))
 	}
-	// A grant revoked after review invalidates the editor session before execution.
-	editorLoginToken = editorClient.csrfFrom("/login")
-	if resp := editorClient.post("/login", url.Values{"username": {"editor_user"}, "password": {"editor-secret-pass"}, "gorilla.csrf.Token": {editorLoginToken}}); resp.Code != http.StatusSeeOther {
-		t.Fatalf("editor re-login status=%d", resp.Code)
-	}
-	newToken = editorClient.csrfFrom("/databases/1/migrations/new")
-	pending := editorClient.post("/databases/1/migrations", url.Values{"title": {"pending review"}, "sql_text": {"SELECT 1;"}, "action": {"draft"}, "gorilla.csrf.Token": {newToken}})
-	if pending.Code != http.StatusSeeOther || pending.Header().Get("Location") != "/databases/1/migrations/5" {
-		t.Fatalf("pending draft status=%d", pending.Code)
-	}
-	pendingDetail := editorClient.get(pending.Header().Get("Location"))
-	_, pendingToken := extractCSRF(t, pendingDetail)
-	pendingStart := strings.Index(pendingDetail.Body.String(), reviewField)
-	if pendingStart < 0 {
-		t.Fatal("pending draft review field missing")
-	}
-	pendingReview := strings.SplitN(pendingDetail.Body.String()[pendingStart+len(reviewField):], `"`, 2)[0]
-	revokeToken = adminClient.csrfFrom("/platform/groups/2")
-	if resp := adminClient.post("/platform/groups/2/grants", url.Values{"database_id": {"1"}, "level": {"0"}, "confirm": {"true"}, "gorilla.csrf.Token": {revokeToken}}); resp.Code != http.StatusSeeOther {
-		t.Fatalf("revoke editor grant status=%d", resp.Code)
-	}
-	if resp := editorClient.post("/databases/1/migrations/5/execute", url.Values{"confirm_execute": {"true"}, "reviewed_draft": {pendingReview}, "gorilla.csrf.Token": {pendingToken}}); resp.Code != http.StatusUnauthorized {
-		t.Fatalf("revoked editor execution status=%d", resp.Code)
-	}
 }
-
 func itoa(n int) string {
 	return (&url.Values{"n": {string(rune('0'))}}).Get("") + strconvItoa(n)
 }

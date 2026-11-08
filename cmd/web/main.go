@@ -108,7 +108,8 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure migration approvals: %w", err)
 	}
-	approvalAPI, err := api.NewApprovalHandler(approvals, sessions, targetEvidence, jobs.NewPostgresJobStore(db).AsContractPublisher())
+	jobStore := jobs.NewPostgresJobStore(db)
+	approvalAPI, err := api.NewApprovalHandler(approvals, sessions, targetEvidence, jobStore.AsContractPublisher())
 	if err != nil {
 		return fmt.Errorf("configure approval API: %w", err)
 	}

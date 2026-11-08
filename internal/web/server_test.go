@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 
@@ -85,8 +84,9 @@ func (f *fakeAdminService) SetGrant(context.Context, contracts.UserID, contracts
 }
 
 type fakeMigrationService struct {
-	authorizer contracts.Authorizer
-	records    []migration.MigrationRecord
+	authorizer    contracts.Authorizer
+	records       []migration.MigrationRecord
+	mutationCalls int
 }
 
 func (f *fakeMigrationService) RequireCreateAccess(ctx context.Context, userID contracts.UserID, dbID contracts.DatabaseID) error {
@@ -108,6 +108,7 @@ func (f *fakeMigrationService) GetMigration(ctx context.Context, userID contract
 }
 
 func (f *fakeMigrationService) CreateDraft(ctx context.Context, userID contracts.UserID, dbID contracts.DatabaseID, title, sqlText string) (migration.MigrationRecord, error) {
+	f.mutationCalls++
 	if err := f.authorizer.RequireDatabaseAccess(ctx, userID, dbID, contracts.ActionCreateMigration); err != nil {
 		return migration.MigrationRecord{}, err
 	}
@@ -115,6 +116,7 @@ func (f *fakeMigrationService) CreateDraft(ctx context.Context, userID contracts
 }
 
 func (f *fakeMigrationService) UpdateDraft(ctx context.Context, userID contracts.UserID, dbID contracts.DatabaseID, version int64, title, sqlText string) (migration.MigrationRecord, error) {
+	f.mutationCalls++
 	if err := f.authorizer.RequireDatabaseAccess(ctx, userID, dbID, contracts.ActionEditMigration); err != nil {
 		return migration.MigrationRecord{}, err
 	}
@@ -122,6 +124,7 @@ func (f *fakeMigrationService) UpdateDraft(ctx context.Context, userID contracts
 }
 
 func (f *fakeMigrationService) ExecuteMigration(ctx context.Context, userID contracts.UserID, dbID contracts.DatabaseID, version int64, reviewed string) (migration.MigrationRecord, error) {
+	f.mutationCalls++
 	if err := f.authorizer.RequireDatabaseAccess(ctx, userID, dbID, contracts.ActionRunMigration); err != nil {
 		return migration.MigrationRecord{}, err
 	}
@@ -129,13 +132,14 @@ func (f *fakeMigrationService) ExecuteMigration(ctx context.Context, userID cont
 }
 
 func (f *fakeMigrationService) RunMigration(ctx context.Context, userID contracts.UserID, dbID contracts.DatabaseID, title, sqlText string) (migration.MigrationRecord, error) {
+	f.mutationCalls++
 	if err := f.authorizer.RequireDatabaseAccess(ctx, userID, dbID, contracts.ActionRunMigration); err != nil {
 		return migration.MigrationRecord{}, err
 	}
 	return migration.MigrationRecord{Version: 1, Title: title, SQLText: sqlText, Status: migration.StatusApplied, CreatedBy: userID, ExecutedBy: userID}, nil
 }
 
-func newFullTestServer(t *testing.T) (http.Handler, *fakeSessions, *fakeWebAuthorizer) {
+func newFullTestServer(t *testing.T) (http.Handler, *fakeSessions, *fakeWebAuthorizer, *fakeMigrationService) {
 	t.Helper()
 	authz := &fakeWebAuthorizer{
 		admins: map[contracts.UserID]bool{"1": true},
@@ -150,19 +154,20 @@ func newFullTestServer(t *testing.T) (http.Handler, *fakeSessions, *fakeWebAutho
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = dbManager.Close() })
+	migrations := &fakeMigrationService{authorizer: authz}
 	handler, err := New(Config{
 		Authenticator: &fakeAuthenticator{username: "admin", password: "secret-password", userID: "1"},
 		Sessions:      sessions,
 		Authorizer:    authz,
 		Platform:      &fakeAdminService{users: []platform.User{{ID: "1", Username: "admin", IsPlatformAdmin: true}}},
 		Databases:     dbManager,
-		Migrations:    &fakeMigrationService{authorizer: authz},
+		Migrations:    migrations,
 		CSRFKey:       bytes.Repeat([]byte{1}, 32),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return handler, sessions, authz
+	return handler, sessions, authz, migrations
 }
 
 func TestHomePageRenders(t *testing.T) {
@@ -180,7 +185,7 @@ func TestHomePageRenders(t *testing.T) {
 }
 
 func TestHomePageHidesAdminLinksFromNonAdmin(t *testing.T) {
-	handler, sessions, _ := newFullTestServer(t)
+	handler, sessions, _, _ := newFullTestServer(t)
 	sessions.authenticated = true
 
 	// Non-admin user must not see platform administration links on home.
@@ -216,7 +221,7 @@ func TestHomePageHidesAdminLinksFromNonAdmin(t *testing.T) {
 }
 
 func TestMountedRoutesEnforceSessionCSRFAndMigrationPrecedence(t *testing.T) {
-	handler, sessions, _ := newFullTestServer(t)
+	handler, sessions, _, migrations := newFullTestServer(t)
 
 	// 1. Without an active session, protected GET routes other than home return 401.
 	for _, path := range []string{
@@ -226,7 +231,6 @@ func TestMountedRoutesEnforceSessionCSRFAndMigrationPrecedence(t *testing.T) {
 		"/databases/connections/new",
 		"/databases/10/schemas/diff",
 		"/databases/10/migrations",
-		"/databases/10/migrations/new",
 		"/migrations?database_id=10",
 	} {
 		resp := httptest.NewRecorder()
@@ -271,7 +275,7 @@ func TestMountedRoutesEnforceSessionCSRFAndMigrationPrecedence(t *testing.T) {
 		{"/platform/users", http.StatusForbidden, ""},
 		{"/databases/connections/new", http.StatusForbidden, ""},
 		{"/databases/10/migrations", http.StatusOK, "Riwayat Migration"},
-		{"/databases/10/migrations/new", http.StatusForbidden, ""},
+		{"/databases/10/migrations/new", http.StatusNotFound, ""},
 		{"/migrations?database_id=10", http.StatusSeeOther, ""},
 	} {
 		resp := httptest.NewRecorder()
@@ -284,30 +288,26 @@ func TestMountedRoutesEnforceSessionCSRFAndMigrationPrecedence(t *testing.T) {
 		}
 	}
 
-	// 4. View + Edit user ("3") can open the migration editor and submit with valid CSRF,
-	// while POST without CSRF is rejected with 403.
+	// 4. Legacy M1 mutation endpoints are not mounted, regardless of session or CSRF.
 	sessions.createdFor = "3"
-	editorResp := httptest.NewRecorder()
-	handler.ServeHTTP(editorResp, httptest.NewRequest(http.MethodGet, "http://example.com/databases/10/migrations/new", nil))
-	if editorResp.Code != http.StatusOK || !strings.Contains(editorResp.Body.String(), "Buat migration") {
-		t.Fatalf("view-edit GET /databases/10/migrations/new status = %d", editorResp.Code)
+	history := httptest.NewRecorder()
+	handler.ServeHTTP(history, httptest.NewRequest(http.MethodGet, "http://example.com/databases/10/migrations", nil))
+	if history.Code != http.StatusOK || strings.Contains(history.Body.String(), "Buat Migration Baru") {
+		t.Fatalf("editor legacy history status/content = %d/%s; should remain read-only", history.Code, history.Body.String())
 	}
-
-	noCSRF := postForm(handler, "/databases/10/migrations", url.Values{
-		"title": {"init"}, "sql_text": {"SELECT 1;"}, "action": {"draft"},
-	}, nil)
-	if noCSRF.Code != http.StatusForbidden {
-		t.Fatalf("POST without CSRF status = %d, want 403", noCSRF.Code)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/databases/10/migrations/new"},
+		{http.MethodPost, "/databases/10/migrations"},
+		{http.MethodPost, "/databases/10/migrations/1/edit"},
+		{http.MethodPost, "/databases/10/migrations/1/execute"},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, "http://example.com"+tc.path, strings.NewReader("title=attack&sql_text=DROP+TABLE+items")))
+		if rec.Code == http.StatusOK || rec.Code == http.StatusSeeOther {
+			t.Fatalf("legacy mutation route %s %s unexpectedly served: %d", tc.method, tc.path, rec.Code)
+		}
 	}
-
-	cookies, token := getCSRFToken(t, handler, "/databases/10/migrations/new")
-	withCSRF := postForm(handler, "/databases/10/migrations", url.Values{
-		"title":              {"init"},
-		"sql_text":           {"SELECT 1;"},
-		"action":             {"draft"},
-		"gorilla.csrf.Token": {token},
-	}, cookies)
-	if withCSRF.Code != http.StatusSeeOther || withCSRF.Header().Get("Location") != "/databases/10/migrations/1" {
-		t.Fatalf("POST draft with CSRF status = %d, location = %q", withCSRF.Code, withCSRF.Header().Get("Location"))
+	if migrations.mutationCalls != 0 {
+		t.Fatalf("legacy migration service received %d mutation calls", migrations.mutationCalls)
 	}
 }

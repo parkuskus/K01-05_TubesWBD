@@ -41,6 +41,7 @@ type Handler struct {
 	createAccess createAccessChecker
 	adminAccess  adminAccessChecker
 	currentUser  func(*http.Request) (contracts.UserID, bool)
+	readOnly     bool
 }
 
 func NewHandler(service MigrationService) (*Handler, error) {
@@ -74,6 +75,33 @@ func RegisterRoutes(mux *http.ServeMux, service MigrationService, wrap ...func(h
 		return err
 	}
 	h.RegisterRoutes(mux, wrap...)
+	return nil
+}
+
+// RegisterReadOnlyRoutes mounts only legacy history pages; M1 mutations must
+// go through the M2 approval and execution queue instead.
+func RegisterReadOnlyRoutes(mux *http.ServeMux, service MigrationService, wrap ...func(http.Handler) http.Handler) error {
+	h, err := NewHandler(service)
+	if err != nil {
+		return err
+	}
+	h.readOnly = true
+	apply := func(handler http.HandlerFunc) http.Handler {
+		var wrapped http.Handler = handler
+		for i := len(wrap) - 1; i >= 0; i-- {
+			if wrap[i] != nil {
+				wrapped = wrap[i](wrapped)
+			}
+		}
+		return wrapped
+	}
+	mux.Handle("GET /migrations", apply(h.redirectRootMigrations))
+	mux.Handle("GET /databases/{databaseID}/migrations", apply(h.listHistory))
+	mux.Handle("GET /databases/{databaseID}/migrations/{version}", apply(h.getMigrationDetail))
+	mux.HandleFunc("GET /databases/{databaseID}/migrations/new", http.NotFound)
+	mux.HandleFunc("POST /databases/{databaseID}/migrations", http.NotFound)
+	mux.HandleFunc("POST /databases/{databaseID}/migrations/{version}/edit", http.NotFound)
+	mux.HandleFunc("POST /databases/{databaseID}/migrations/{version}/execute", http.NotFound)
 	return nil
 }
 
@@ -123,11 +151,13 @@ func (h *Handler) listHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	canEdit := false
-	if err := h.createAccess.RequireCreateAccess(r.Context(), userID, dbID); err == nil {
-		canEdit = true
-	} else if !errors.Is(err, contracts.ErrForbidden) {
-		h.writeServiceError(w, err)
-		return
+	if !h.readOnly {
+		if err := h.createAccess.RequireCreateAccess(r.Context(), userID, dbID); err == nil {
+			canEdit = true
+		} else if !errors.Is(err, contracts.ErrForbidden) {
+			h.writeServiceError(w, err)
+			return
+		}
 	}
 
 	renderComponent(w, r, http.StatusOK, historyPage(HistoryPageData{
@@ -246,11 +276,13 @@ func (h *Handler) getMigrationDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	canEdit := false
-	if err := h.createAccess.RequireCreateAccess(r.Context(), userID, dbID); err == nil {
-		canEdit = true
-	} else if !errors.Is(err, contracts.ErrForbidden) {
-		h.writeServiceError(w, err)
-		return
+	if !h.readOnly {
+		if err := h.createAccess.RequireCreateAccess(r.Context(), userID, dbID); err == nil {
+			canEdit = true
+		} else if !errors.Is(err, contracts.ErrForbidden) {
+			h.writeServiceError(w, err)
+			return
+		}
 	}
 
 	renderComponent(w, r, http.StatusOK, detailPage(DetailPageData{
