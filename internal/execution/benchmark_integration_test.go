@@ -362,6 +362,7 @@ func TestPerf01BatchVsSingleUpdateBenchmarkIntegration(t *testing.T) {
 		if _, err := adminDB.ExecContext(cleanupCtx, "DROP SCHEMA IF EXISTS "+quotedSchema+" CASCADE"); err != nil {
 			t.Errorf("drop isolated benchmark schema: %v", err)
 		}
+		// shortcut: cleanup assumes this dedicated test DB has no concurrent users; use a separate DB for concurrent benchmarks.
 		if _, err := adminDB.ExecContext(cleanupCtx, `DROP SCHEMA IF EXISTS if3110_platform CASCADE`); err != nil {
 			t.Errorf("drop benchmark-owned metadata schema: %v", err)
 		}
