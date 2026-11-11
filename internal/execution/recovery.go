@@ -454,6 +454,11 @@ func (r *RecoveryExecutor) Execute(ctx context.Context, env ExecutionEnv) (Execu
 	// interrupted transaction rolled back). Proceed with inner execution.
 	res, execErr := r.inner.Execute(ctx, env)
 
+	if execErr == nil && (res.JobStatus == "" || res.JobStatus == contracts.JobStatusSuccess) &&
+		env.Claimed.Job.Plan.OriginExecutionID != "" && r.gates != nil {
+		_ = r.gates.ClearGate(ctx, env.Claimed.Job.DatabaseID)
+	}
+
 	// 3. If commit outcome is UNKNOWN, activate the UNKNOWN gate on platform and target
 	// so no subsequent migration can run until a future reconciliation proves the outcome.
 	if res.JobStatus == contracts.JobStatusUnknown {

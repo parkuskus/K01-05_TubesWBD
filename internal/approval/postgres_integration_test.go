@@ -607,3 +607,58 @@ func TestPostgresPolicyMutationSerializesBeforeVote(t *testing.T) {
 		t.Fatalf("vote concurrent with policy mutation = %v, want ErrStale", err)
 	}
 }
+
+func TestPostgresReplacementMigrationAfterFailedLockedVersionAndCorrectiveRecovery(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.grant(t, f.groups[0], f.users[0], f.users[1], contracts.AccessViewEdit)
+	ctx := context.Background()
+
+	// Create v1 (d1) and v2 (d2). While d1 is still DRAFT, planning d2 on top of head v0 must fail with ErrHeadMismatch.
+	d1 := f.createDefinition(t)
+	d2 := f.createDefinition(t)
+	req2, err := f.service.Submit(ctx, f.users[0], f.databaseID, d2.ID, d2.Revision, contracts.DirectionApply, "")
+	if err != nil {
+		t.Fatalf("submit d2: %v", err)
+	}
+	req2, err = f.service.Approve(ctx, f.users[1], req2.ID, d2.Revision, req2.Round, f.groups[0], req2.Checksum)
+	if err != nil {
+		t.Fatalf("approve d2: %v", err)
+	}
+	if _, err := f.service.Plan(ctx, f.users[0], req2.ID, approvalEvidence{}, "exec-d2-early"); !errors.Is(err, contracts.ErrHeadMismatch) {
+		t.Fatalf("plan d2 while d1 is still DRAFT = %v, want ErrHeadMismatch", err)
+	}
+
+	// Now mark d1 as LOCKED (attempted & failed, so head remains at v0). Planning d2 now succeeds!
+	if err := f.definitions.MarkAttempted(ctx, d1.ID, d1.Revision); err != nil {
+		t.Fatalf("MarkAttempted d1: %v", err)
+	}
+	plan2, err := f.service.Plan(ctx, f.users[0], req2.ID, approvalEvidence{}, "exec-d2-ok")
+	if err != nil || plan2.Version != 2 {
+		t.Fatalf("plan replacement d2 after failed locked d1 = %+v, %v", plan2, err)
+	}
+
+	// Also verify corrective migration d3 when d2 is LOCKED and left a PARTIALLY_REVERTED gate.
+	if err := f.definitions.MarkAttempted(ctx, d2.ID, d2.Revision); err != nil {
+		t.Fatalf("MarkAttempted d2: %v", err)
+	}
+	d3 := f.createDefinition(t)
+	req3, err := f.service.SubmitWithOrigin(ctx, f.users[0], f.databaseID, d3.ID, d3.Revision, contracts.DirectionApply, "", "exec-d2-partial")
+	if err != nil {
+		t.Fatalf("submit corrective d3: %v", err)
+	}
+	req3, err = f.service.Approve(ctx, f.users[1], req3.ID, d3.Revision, req3.Round, f.groups[0], req3.Checksum)
+	if err != nil {
+		t.Fatalf("approve corrective d3: %v", err)
+	}
+	gatedHead := contracts.ActiveHeadState{
+		UnresolvedExecutionID: "exec-d2-partial",
+		UnresolvedReason:      contracts.GateReasonPartiallyReverted,
+	}
+	plan3, err := f.service.Plan(ctx, f.users[0], req3.ID, approvalEvidence{head: gatedHead}, "exec-d3-corrective")
+	if err != nil || plan3.Version != 3 || plan3.OriginExecutionID != "exec-d2-partial" {
+		t.Fatalf("plan corrective d3 = %+v, %v", plan3, err)
+	}
+	if err := f.service.Revalidate(ctx, plan3, gatedHead); err != nil {
+		t.Fatalf("revalidate corrective d3 under gate: %v", err)
+	}
+}

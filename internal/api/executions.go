@@ -264,11 +264,12 @@ func (h *executionHandler) history(w http.ResponseWriter, r *http.Request, id co
 		ActiveHead      any                              `json:"active_head"`
 		RollbackOrigins map[string]contracts.ExecutionID `json:"rollback_origins"`
 	}{out, next, struct {
-		ExecutionID      contracts.ExecutionID `json:"execution_id"`
-		MigrationID      contracts.MigrationID `json:"migration_id"`
-		Version          int64                 `json:"version"`
-		UnresolvedReason contracts.GateReason  `json:"unresolved_reason"`
-	}{head.ExecutionID, head.MigrationID, head.Version, head.UnresolvedReason}, origins})
+		ExecutionID           contracts.ExecutionID `json:"execution_id"`
+		MigrationID           contracts.MigrationID `json:"migration_id"`
+		Version               int64                 `json:"version"`
+		UnresolvedExecutionID contracts.ExecutionID `json:"unresolved_execution_id,omitempty"`
+		UnresolvedReason      contracts.GateReason  `json:"unresolved_reason"`
+	}{head.ExecutionID, head.MigrationID, head.Version, head.UnresolvedExecutionID, head.UnresolvedReason}, origins})
 }
 
 func (h *executionHandler) fail(w http.ResponseWriter, err error) {

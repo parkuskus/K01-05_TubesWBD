@@ -162,14 +162,21 @@ func (e *OrdinaryExecutor) Execute(ctx context.Context, env ExecutionEnv) (Execu
 		}, nil
 	}
 
+	resolvesPartialGate := false
 	if currentHead.UnresolvedReason != "" {
-		return ExecutionResult{
-			JobStatus:     contracts.JobStatusBlocked,
-			AttemptStatus: contracts.AttemptStatusRolledBack,
-			ExecutedSQL:   sqlToRun,
-			ErrorCode:     "EXECUTION_GATE_BLOCKED",
-			ErrorMessage:  contracts.ErrExecutionGateBlocked.Error(),
-		}, nil
+		resolvesPartialGate = (plan.Direction == contracts.DirectionApply || plan.Direction == contracts.DirectionForward) &&
+			plan.OriginExecutionID != "" &&
+			(currentHead.UnresolvedExecutionID == "" || currentHead.UnresolvedExecutionID == plan.OriginExecutionID) &&
+			(currentHead.UnresolvedReason == contracts.GateReasonPartial || currentHead.UnresolvedReason == contracts.GateReasonPartiallyReverted)
+		if !resolvesPartialGate {
+			return ExecutionResult{
+				JobStatus:     contracts.JobStatusBlocked,
+				AttemptStatus: contracts.AttemptStatusRolledBack,
+				ExecutedSQL:   sqlToRun,
+				ErrorCode:     "EXECUTION_GATE_BLOCKED",
+				ErrorMessage:  contracts.ErrExecutionGateBlocked.Error(),
+			}, nil
+		}
 	}
 
 	if currentHead.ExecutionID != plan.ExpectedActiveHead {
@@ -352,6 +359,17 @@ func (e *OrdinaryExecutor) Execute(ctx context.Context, env ExecutionEnv) (Execu
 			ErrorCode:     extractSQLState(err, "UPDATE_HEAD_STATE_ERROR"),
 			ErrorMessage:  SanitizeExecutionError(err),
 		}, nil
+	}
+	if resolvesPartialGate {
+		if err := ClearTargetMigrationGate(ctx, tx); err != nil {
+			return ExecutionResult{
+				JobStatus:     contracts.JobStatusFailed,
+				AttemptStatus: contracts.AttemptStatusRolledBack,
+				ExecutedSQL:   sqlToRun,
+				ErrorCode:     extractSQLState(err, "CLEAR_GATE_STATE_ERROR"),
+				ErrorMessage:  SanitizeExecutionError(err),
+			}, nil
+		}
 	}
 
 	if err := commitTxWithTelemetry(ctx, tx, sqlToRun, affectedRows); err != nil {

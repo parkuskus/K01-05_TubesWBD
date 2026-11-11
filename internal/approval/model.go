@@ -47,7 +47,8 @@ type Request struct {
 	Status             string                       `json:"status"`
 	Round              int                          `json:"review_round"`
 	CreatedBy          contracts.UserID             `json:"created_by"`
-	CreatedAt          time.Time                    `json:"created_at"`
-	Migration          definition.Definition        `json:"migration"`
-	Requirements       []Requirement                `json:"requirements"`
+	CreatedAt             time.Time                    `json:"created_at"`
+	Migration             definition.Definition        `json:"migration"`
+	Requirements          []Requirement                `json:"requirements"`
+	AllowedAfterFailedGap bool                         `json:"-"`
 }

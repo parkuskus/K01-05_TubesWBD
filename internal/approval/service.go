@@ -85,12 +85,20 @@ func (s *Service) SubmitWithOrigin(ctx context.Context, actor contracts.UserID, 
 	if err != nil || revision < 1 || !direction.IsValid() || len(expectedHead) > 128 || len(originExecutionID) > 128 {
 		return Request{}, ErrInvalidInput
 	}
-	needsOrigin := direction == contracts.DirectionForward || direction == contracts.DirectionResume || direction == contracts.DirectionCompensate
-	if needsOrigin != (strings.TrimSpace(originExecutionID) != "") {
-		return Request{}, ErrInvalidInput
-	}
-	if direction == contracts.DirectionRollback {
+	hasOrigin := strings.TrimSpace(originExecutionID) != ""
+	switch direction {
+	case contracts.DirectionForward, contracts.DirectionResume, contracts.DirectionCompensate:
+		if !hasOrigin {
+			return Request{}, ErrInvalidInput
+		}
+	case contracts.DirectionRollback:
+		if hasOrigin {
+			return Request{}, ErrInvalidInput
+		}
 		originExecutionID = expectedHead
+	case contracts.DirectionApply:
+		// APPLY normally has empty originExecutionID, or may bind originExecutionID
+		// when submitting a corrective migration for an active PARTIAL/PARTIALLY_REVERTED gate.
 	}
 	if err := s.authorizer.RequireDatabaseAccess(ctx, actor, databaseID, contracts.ActionCreateMigration); err != nil {
 		return Request{}, err
@@ -135,7 +143,8 @@ func (s *Service) SubmitWithOrigin(ctx context.Context, actor contracts.UserID, 
 	if err := tx.QueryRowContext(ctx, `SELECT d.state,d.current_revision,d.connection_revision,r.checksum FROM migration_definitions d JOIN migration_revisions r ON r.migration_id=d.id AND r.revision=d.current_revision WHERE d.id=$1 AND d.database_id=$2 FOR UPDATE OF d`, migID, dbID).Scan(&state, &currentRevision, &definitionConnectionRevision, &checksum); err != nil {
 		return Request{}, approvalError(err)
 	}
-	validState := state == "DRAFT" && direction == contracts.DirectionApply || state == "LOCKED" && direction != contracts.DirectionApply
+	validState := (state == "DRAFT" && (direction == contracts.DirectionApply || (direction == contracts.DirectionForward && hasOrigin))) ||
+		(state == "LOCKED" && direction != contracts.DirectionApply)
 	if !validState || currentRevision != revision || checksum != report.Checksum || definitionConnectionRevision != connectionRevision {
 		return Request{}, ErrConflict
 	}
@@ -181,7 +190,7 @@ func (s *Service) SubmitWithOrigin(ctx context.Context, actor contracts.UserID, 
 			return Request{}, approvalError(err)
 		}
 	}
-	if direction == contracts.DirectionApply {
+	if state == "DRAFT" && (direction == contracts.DirectionApply || direction == contracts.DirectionForward) {
 		if _, err := tx.ExecContext(ctx, `UPDATE migration_definitions SET state='IN_REVIEW',updated_at=NOW() WHERE id=$1 AND state='DRAFT'`, migID); err != nil {
 			return Request{}, approvalError(err)
 		}
@@ -369,7 +378,8 @@ func (s *Service) Approve(ctx context.Context, actor contracts.UserID, requestID
 		return Request{}, approvalError(err)
 	}
 	liveRequirements.Close()
-	validState := state == "IN_REVIEW" && item.Direction == contracts.DirectionApply || state == "LOCKED" && item.Direction != contracts.DirectionApply
+	validState := (state == "IN_REVIEW" && (item.Direction == contracts.DirectionApply || (item.Direction == contracts.DirectionForward && item.OriginExecutionID != ""))) ||
+		(state == "LOCKED" && item.Direction != contracts.DirectionApply)
 	stale := livePolicy != item.PolicyVersion || liveConnection != item.ConnectionRevision || !validState || currentRevision != item.Revision || liveChecksum != item.RevisionChecksum || len(live) != len(requirements)
 	for i := range live {
 		if i >= len(requirements) || live[i] != requirements[i] {
@@ -471,7 +481,81 @@ func (s *Service) Plan(ctx context.Context, actor contracts.UserID, requestID co
 	if err != nil {
 		return contracts.ExecutionPlan{}, err
 	}
+	if request.Migration.Version > head.Version+1 {
+		allowed, err := s.canAdvanceAfterFailedVersions(ctx, request.DatabaseID, head.Version, request.Migration.Version, head.UnresolvedExecutionID, request.OriginExecutionID)
+		if err != nil {
+			return contracts.ExecutionPlan{}, err
+		}
+		request.AllowedAfterFailedGap = allowed
+	}
 	return BuildExecutionPlan(request, history, head, executionID)
+}
+
+func (s *Service) canAdvanceAfterFailedVersions(
+	ctx context.Context,
+	databaseID contracts.DatabaseID,
+	headVersion int64,
+	targetVersion int64,
+	unresolvedExecutionID contracts.ExecutionID,
+	requestOriginExecutionID contracts.ExecutionID,
+) (bool, error) {
+	if targetVersion <= headVersion+1 {
+		return false, nil
+	}
+	var totalIntermediate, unlockedIntermediate int
+	if err := s.db.QueryRowContext(
+		ctx,
+		`SELECT count(*), count(*) FILTER (WHERE state <> 'LOCKED')
+		 FROM migration_definitions
+		 WHERE database_id = $1 AND version > $2 AND version < $3`,
+		databaseID,
+		headVersion,
+		targetVersion,
+	).Scan(&totalIntermediate, &unlockedIntermediate); err != nil {
+		return false, approvalError(err)
+	}
+	if totalIntermediate == 0 || unlockedIntermediate > 0 {
+		return false, nil
+	}
+
+	var jobsTable sql.NullString
+	if err := s.db.QueryRowContext(ctx, `SELECT to_regclass('jobs')`).Scan(&jobsTable); err != nil {
+		return false, approvalError(err)
+	}
+	if !jobsTable.Valid || strings.TrimSpace(jobsTable.String) == "" {
+		return true, nil
+	}
+
+	resolvingOrigin := ""
+	if requestOriginExecutionID != "" && requestOriginExecutionID == unresolvedExecutionID {
+		resolvingOrigin = string(requestOriginExecutionID)
+	}
+
+	var blockingJobs int
+	if err := s.db.QueryRowContext(
+		ctx,
+		`SELECT count(*)
+		 FROM migration_definitions d
+		 JOIN operation_requests o ON o.migration_id = d.id AND o.database_id = d.database_id
+		 JOIN jobs j ON j.request_id = o.id::text AND j.database_id = d.database_id::text
+		 WHERE d.database_id = $1
+		   AND d.version > $2
+		   AND d.version < $3
+		   AND (
+			j.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'UNKNOWN', 'BLOCKED')
+			OR (
+				j.status IN ('PARTIAL', 'PARTIALLY_REVERTED')
+				AND ($4 = '' OR (j.execution_id <> $4 AND COALESCE(j.plan_payload->>'OriginExecutionID', '') <> $4))
+			)
+		   )`,
+		databaseID,
+		headVersion,
+		targetVersion,
+		resolvingOrigin,
+	).Scan(&blockingJobs); err != nil {
+		return false, approvalError(err)
+	}
+	return blockingJobs == 0, nil
 }
 
 // Revalidate checks the immutable request snapshot against live platform state
@@ -496,7 +580,11 @@ func (s *Service) Revalidate(ctx context.Context, plan contracts.ExecutionPlan, 
 	if currentHead.ExecutionID != plan.ExpectedActiveHead {
 		return contracts.ErrHeadMismatch
 	}
-	isRecovery := plan.Direction == contracts.DirectionResume || plan.Direction == contracts.DirectionCompensate
+	isRecovery := plan.Direction == contracts.DirectionResume ||
+		plan.Direction == contracts.DirectionCompensate ||
+		((plan.Direction == contracts.DirectionApply || plan.Direction == contracts.DirectionForward) &&
+			plan.OriginExecutionID != "" &&
+			(currentHead.UnresolvedReason == contracts.GateReasonPartial || currentHead.UnresolvedReason == contracts.GateReasonPartiallyReverted))
 	if isRecovery {
 		if currentHead.UnresolvedExecutionID == "" || currentHead.UnresolvedExecutionID != plan.OriginExecutionID || currentHead.UnresolvedReason != contracts.GateReasonPartial && currentHead.UnresolvedReason != contracts.GateReasonPartiallyReverted {
 			return contracts.ErrExecutionGateBlocked
