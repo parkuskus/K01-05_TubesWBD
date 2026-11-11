@@ -33,6 +33,7 @@ type Requirement struct {
 
 type Request struct {
 	ID                 contracts.OperationRequestID `json:"id"`
+	JobID              contracts.JobID              `json:"job_id,omitempty"`
 	DatabaseID         contracts.DatabaseID         `json:"database_id"`
 	MigrationID        contracts.MigrationID        `json:"migration_id"`
 	Revision           int                          `json:"revision"`
