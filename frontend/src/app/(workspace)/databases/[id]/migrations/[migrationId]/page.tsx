@@ -1,4 +1,7 @@
+import type { Metadata } from "next";
 import { MigrationEditor } from "@/components/migration-editor";
+
+export const metadata: Metadata = { title: "Detail migration" };
 
 export default async function MigrationPage({
   params,
