@@ -659,22 +659,24 @@ func (s *Service) RevalidateAtBatchBoundary(ctx context.Context, plan contracts.
 	}
 	defer tx.Rollback()
 
-	// 1. Verify platform policy version
-	var currentPolicy int64
-	if err := tx.QueryRowContext(ctx, `SELECT version FROM platform_policy_version WHERE id = true FOR SHARE`).Scan(&currentPolicy); err != nil {
-		return approvalError(err)
-	}
-	if currentPolicy != plan.PolicyVersion {
-		return contracts.ErrStalePolicyVersion
-	}
-
-	// 2. Verify connection revision
+	// 1. Verify connection revision first so target physical connection changes
+	// are classified specifically as ErrStaleConnectionRevision (even though triggers
+	// on database_connections also bump platform_policy_version).
 	var currentConnRev int64
 	if err := tx.QueryRowContext(ctx, `SELECT revision FROM database_connections WHERE id = $1 FOR SHARE`, plan.TargetDatabaseID).Scan(&currentConnRev); err != nil {
 		return approvalError(err)
 	}
 	if currentConnRev != plan.TargetConnectionRevision {
 		return contracts.ErrStaleConnectionRevision
+	}
+
+	// 2. Verify platform policy version
+	var currentPolicy int64
+	if err := tx.QueryRowContext(ctx, `SELECT version FROM platform_policy_version WHERE id = true FOR SHARE`).Scan(&currentPolicy); err != nil {
+		return approvalError(err)
+	}
+	if currentPolicy != plan.PolicyVersion {
+		return contracts.ErrStalePolicyVersion
 	}
 
 	// 3. Verify operation request status and recorded snapshot
@@ -692,11 +694,11 @@ func (s *Service) RevalidateAtBatchBoundary(ctx context.Context, plan contracts.
 	if reqStatus != "APPROVED" && reqStatus != "QUEUED" {
 		return contracts.ErrApprovalInvalidated
 	}
-	if reqPolicy != plan.PolicyVersion {
-		return contracts.ErrStalePolicyVersion
-	}
 	if reqConnRev != plan.TargetConnectionRevision {
 		return contracts.ErrStaleConnectionRevision
+	}
+	if reqPolicy != plan.PolicyVersion {
+		return contracts.ErrStalePolicyVersion
 	}
 
 	// 4. Verify that required approver group grants and group leaders remain valid

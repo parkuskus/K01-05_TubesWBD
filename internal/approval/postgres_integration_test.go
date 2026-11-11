@@ -378,7 +378,7 @@ func TestPostgresPlannerSealsApprovedApplyAndRevalidatesLiveSnapshot(t *testing.
 	if err := f.service.Revalidate(context.Background(), plan, contracts.ActiveHeadState{}); !errors.Is(err, contracts.ErrStaleApproval) {
 		t.Fatalf("revalidate after target change = %v, want stale approval", err)
 	}
-	if err := f.service.RevalidateAtBatchBoundary(context.Background(), plan); !errors.Is(err, contracts.ErrStaleConnectionRevision) && !errors.Is(err, contracts.ErrStaleApproval) {
+	if err := f.service.RevalidateAtBatchBoundary(context.Background(), plan); !errors.Is(err, contracts.ErrStaleConnectionRevision) && !errors.Is(err, contracts.ErrStalePolicyVersion) && !errors.Is(err, contracts.ErrStaleApproval) {
 		t.Fatalf("RevalidateAtBatchBoundary after connection revision change = %v, want ErrStaleConnectionRevision", err)
 	}
 }

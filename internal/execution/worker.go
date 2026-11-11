@@ -788,15 +788,15 @@ func (r *PlatformRevalidator) RevalidateAtBatchBoundary(ctx context.Context, pla
 	if err := r.checkPlatformPolicyAndRequest(ctx, plan); err != nil {
 		return err
 	}
-	var currentPolicy int64
-	err := r.platformDB.QueryRowContext(ctx, `SELECT version FROM platform_policy_version WHERE id = true`).Scan(&currentPolicy)
-	if err == nil && currentPolicy != plan.PolicyVersion {
-		return contracts.ErrStalePolicyVersion
-	}
 	var currentConnRev int64
-	err = r.platformDB.QueryRowContext(ctx, `SELECT revision FROM database_connections WHERE id = $1`, plan.TargetDatabaseID).Scan(&currentConnRev)
+	err := r.platformDB.QueryRowContext(ctx, `SELECT revision FROM database_connections WHERE id = $1`, plan.TargetDatabaseID).Scan(&currentConnRev)
 	if err == nil && currentConnRev != plan.TargetConnectionRevision {
 		return contracts.ErrStaleConnectionRevision
+	}
+	var currentPolicy int64
+	err = r.platformDB.QueryRowContext(ctx, `SELECT version FROM platform_policy_version WHERE id = true`).Scan(&currentPolicy)
+	if err == nil && currentPolicy != plan.PolicyVersion {
+		return contracts.ErrStalePolicyVersion
 	}
 	return nil
 }
