@@ -34,9 +34,22 @@ func BuildExecutionPlan(request Request, history []contracts.CommitHistoryEvent,
 		return contracts.ExecutionPlan{}, contracts.ErrHeadMismatch
 	}
 
+	versionValid := request.Migration.Version == head.Version+1 ||
+		(request.Migration.Version > head.Version+1 && request.AllowedAfterFailedGap)
+
 	switch request.Direction {
 	case contracts.DirectionApply:
-		if request.Migration.Version != head.Version+1 || head.UnresolvedReason != "" {
+		if !versionValid {
+			return contracts.ExecutionPlan{}, contracts.ErrHeadMismatch
+		}
+		if request.OriginExecutionID != "" {
+			if head.UnresolvedExecutionID == "" ||
+				request.OriginExecutionID != head.UnresolvedExecutionID ||
+				(head.UnresolvedReason != contracts.GateReasonPartial && head.UnresolvedReason != contracts.GateReasonPartiallyReverted) {
+				return contracts.ExecutionPlan{}, contracts.ErrHeadMismatch
+			}
+			plan.OriginExecutionID = head.UnresolvedExecutionID
+		} else if head.UnresolvedReason != "" {
 			return contracts.ExecutionPlan{}, contracts.ErrHeadMismatch
 		}
 	case contracts.DirectionRollback:
@@ -48,11 +61,18 @@ func BuildExecutionPlan(request Request, history []contracts.CommitHistoryEvent,
 		}
 		plan.OriginExecutionID = head.ExecutionID
 	case contracts.DirectionForward:
-		origin, rolledBack := rollbackOrigin(history, request.Migration.ID)
-		if request.Migration.Version != head.Version+1 || head.UnresolvedReason != "" || !rolledBack || request.OriginExecutionID != origin {
-			return contracts.ExecutionPlan{}, contracts.ErrHeadMismatch
+		if head.UnresolvedReason == contracts.GateReasonPartial || head.UnresolvedReason == contracts.GateReasonPartiallyReverted {
+			if !versionValid || head.UnresolvedExecutionID == "" || request.OriginExecutionID != head.UnresolvedExecutionID {
+				return contracts.ExecutionPlan{}, contracts.ErrHeadMismatch
+			}
+			plan.OriginExecutionID = head.UnresolvedExecutionID
+		} else {
+			origin, rolledBack := rollbackOrigin(history, request.Migration.ID)
+			if !versionValid || head.UnresolvedReason != "" || !rolledBack || request.OriginExecutionID != origin {
+				return contracts.ExecutionPlan{}, contracts.ErrHeadMismatch
+			}
+			plan.OriginExecutionID = origin
 		}
-		plan.OriginExecutionID = origin
 	case contracts.DirectionResume, contracts.DirectionCompensate:
 		if head.UnresolvedExecutionID == "" || request.OriginExecutionID != head.UnresolvedExecutionID || head.UnresolvedReason != contracts.GateReasonPartial && head.UnresolvedReason != contracts.GateReasonPartiallyReverted {
 			return contracts.ExecutionPlan{}, contracts.ErrExecutionGateBlocked

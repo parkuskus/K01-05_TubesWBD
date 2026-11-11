@@ -121,3 +121,43 @@ func TestBuildExecutionPlanPreservesBatchDefinitionJSON(t *testing.T) {
 		t.Fatalf("batch fields did not survive planning: %+v", plan.Batch)
 	}
 }
+
+func TestBuildExecutionPlanAllowsReplacementAfterFailedLockedVersionAndCorrectiveGateRecovery(t *testing.T) {
+	head := contracts.ActiveHeadState{MigrationID: "4", ExecutionID: "exec-4", Version: 4}
+	history := []contracts.CommitHistoryEvent{{ExecutionID: "exec-4", MigrationID: "4", Version: 4, Direction: contracts.DirectionApply}}
+
+	// 1. Replacement v6 after v5 failed: rejected without AllowedAfterFailedGap, accepted when verified.
+	reqV6 := validPlanRequest()
+	reqV6.ExpectedHead = "exec-4"
+	reqV6.Migration.ID = "6"
+	reqV6.Migration.Version = 6
+	if _, err := BuildExecutionPlan(reqV6, history, head, "exec-6"); !errors.Is(err, contracts.ErrHeadMismatch) {
+		t.Fatalf("unverified gap v6 over v4 = %v, want ErrHeadMismatch", err)
+	}
+	reqV6.AllowedAfterFailedGap = true
+	planV6, err := BuildExecutionPlan(reqV6, history, head, "exec-6")
+	if err != nil || planV6.Version != 6 || planV6.ExpectedActiveHead != "exec-4" {
+		t.Fatalf("verified replacement v6 over v4 = %+v, %v", planV6, err)
+	}
+
+	// 2. Corrective migration when target has PARTIALLY_REVERTED gate (e.g. after UNSAFE_BATCH_COMPENSATION).
+	gatedHead := head
+	gatedHead.UnresolvedExecutionID = "exec-5-partial"
+	gatedHead.UnresolvedReason = contracts.GateReasonPartiallyReverted
+
+	// Normal APPLY without OriginExecutionID must be rejected while gate is active.
+	if _, err := BuildExecutionPlan(reqV6, history, gatedHead, "exec-6"); !errors.Is(err, contracts.ErrHeadMismatch) {
+		t.Fatalf("apply without origin on gated head = %v, want ErrHeadMismatch", err)
+	}
+
+	// Corrective APPLY or FORWARD binding OriginExecutionID == gatedHead.UnresolvedExecutionID succeeds.
+	for _, dir := range []contracts.OperationDirection{contracts.DirectionApply, contracts.DirectionForward} {
+		corrective := reqV6
+		corrective.Direction = dir
+		corrective.OriginExecutionID = "exec-5-partial"
+		plan, err := BuildExecutionPlan(corrective, history, gatedHead, "exec-6-corrective")
+		if err != nil || plan.OriginExecutionID != "exec-5-partial" || plan.Direction != dir {
+			t.Fatalf("corrective %s plan = %+v, %v", dir, plan, err)
+		}
+	}
+}

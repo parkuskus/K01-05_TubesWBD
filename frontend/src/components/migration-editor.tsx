@@ -136,18 +136,25 @@ function EditorForm({
   });
   const head = history.data?.active_head;
   const origin = definition ? history.data?.rollback_origins[definition.id] : undefined;
+  const correctiveOrigin =
+    (head?.unresolved_reason === "PARTIAL" || head?.unresolved_reason === "PARTIALLY_REVERTED") &&
+    head.unresolved_execution_id
+      ? head.unresolved_execution_id
+      : undefined;
   const directions =
-    !definition || !head || head.unresolved_reason
+    !definition || !head || (head.unresolved_reason && !correctiveOrigin)
       ? []
-      : definition.state === "DRAFT" && Number(definition.version) === head.version + 1
+      : definition.state === "DRAFT" && Number(definition.version) >= head.version + 1
         ? ["APPLY" as const]
         : definition.state === "LOCKED" &&
             definition.id === head.migration_id &&
-            !definition.is_irreversible
+            !definition.is_irreversible &&
+            !head.unresolved_reason
           ? ["ROLLBACK" as const]
           : definition.state === "LOCKED" &&
-              Number(definition.version) === head.version + 1 &&
-              origin
+              Number(definition.version) >= head.version + 1 &&
+              origin &&
+              !head.unresolved_reason
             ? ["FORWARD" as const]
             : [];
   const base = `/databases/${resourceID(id)}/migrations`;
@@ -477,7 +484,11 @@ function EditorForm({
                         revision: definition.revision,
                         direction,
                         expected_head: head!.execution_id,
-                        ...(direction === "FORWARD" ? { origin_execution_id: origin } : {}),
+                        ...(direction === "FORWARD"
+                          ? { origin_execution_id: origin }
+                          : correctiveOrigin
+                            ? { origin_execution_id: correctiveOrigin }
+                            : {}),
                       });
                       if (!request.id)
                         throw new ApiError("Respons review tidak valid.", 200, "INVALID_RESPONSE");

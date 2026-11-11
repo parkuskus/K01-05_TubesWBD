@@ -675,7 +675,13 @@ func selectCandidateJobForClaim(
 			FROM database_execution_gates g
 			WHERE g.database_id = j.database_id
 			  AND NOT (
-				(j.direction IN ('RESUME', 'COMPENSATE') AND g.reason IN ('PARTIAL', 'PARTIALLY_REVERTED'))
+				(
+					g.reason IN ('PARTIAL', 'PARTIALLY_REVERTED')
+					AND (
+						j.direction IN ('RESUME', 'COMPENSATE')
+						OR (j.direction IN ('APPLY', 'FORWARD') AND COALESCE(j.plan_payload->>'OriginExecutionID', '') = g.execution_id AND g.execution_id <> '')
+					)
+				)
 				OR (g.reason = 'UNKNOWN' AND (g.job_id = j.id OR g.execution_id = j.execution_id))
 				OR (j.status = 'RUNNING' AND (g.job_id = j.id OR g.execution_id = j.execution_id))
 			  )

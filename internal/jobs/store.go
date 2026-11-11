@@ -346,10 +346,11 @@ func validateAndQueueOperation(ctx context.Context, tx *sql.Tx, plan contracts.E
 	}
 	var liveRevision int
 	var liveChecksum, definitionState string
-	if err := tx.QueryRowContext(ctx, `SELECT d.current_revision,d.state,r.checksum FROM migration_definitions d JOIN migration_revisions r ON r.migration_id=d.id AND r.revision=d.current_revision WHERE d.database_id=$1 AND d.id=$2 AND (($3='APPLY' AND d.state='IN_REVIEW') OR ($3<>'APPLY' AND d.state='LOCKED')) FOR UPDATE OF d`, plan.TargetDatabaseID, plan.MigrationID, plan.Direction).Scan(&liveRevision, &definitionState, &liveChecksum); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT d.current_revision,d.state,r.checksum FROM migration_definitions d JOIN migration_revisions r ON r.migration_id=d.id AND r.revision=d.current_revision WHERE d.database_id=$1 AND d.id=$2 AND (($3='APPLY' AND d.state='IN_REVIEW') OR ($3='FORWARD' AND d.state IN ('IN_REVIEW','LOCKED')) OR ($3 NOT IN ('APPLY','FORWARD') AND d.state='LOCKED')) FOR UPDATE OF d`, plan.TargetDatabaseID, plan.MigrationID, plan.Direction).Scan(&liveRevision, &definitionState, &liveChecksum); err != nil {
 		return contracts.ErrStaleApproval
 	}
-	validDefinitionState := definitionState == "IN_REVIEW" && plan.Direction == contracts.DirectionApply || definitionState == "LOCKED" && plan.Direction != contracts.DirectionApply
+	validDefinitionState := (definitionState == "IN_REVIEW" && (plan.Direction == contracts.DirectionApply || (plan.Direction == contracts.DirectionForward && plan.OriginExecutionID != ""))) ||
+		(definitionState == "LOCKED" && plan.Direction != contracts.DirectionApply)
 	if livePolicy != plan.PolicyVersion || liveConnection != plan.TargetConnectionRevision || liveRevision != revision || liveChecksum != revisionChecksum || !validDefinitionState {
 		return contracts.ErrStaleApproval
 	}

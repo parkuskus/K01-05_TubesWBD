@@ -136,6 +136,7 @@ export type HistoryPage = {
     execution_id: string;
     migration_id: string;
     version: number;
+    unresolved_execution_id?: string;
     unresolved_reason: string;
   };
   rollback_origins: Record<string, string>;

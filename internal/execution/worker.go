@@ -535,7 +535,9 @@ func (w *Worker) revalidateUnderLock(
 		telemetry.FinishSpan(span, err)
 	}()
 	if currentHead.UnresolvedReason != "" {
-		isRecovery := (plan.Direction == contracts.DirectionResume || plan.Direction == contracts.DirectionCompensate) &&
+		isRecovery := (plan.Direction == contracts.DirectionResume ||
+			plan.Direction == contracts.DirectionCompensate ||
+			((plan.Direction == contracts.DirectionApply || plan.Direction == contracts.DirectionForward) && plan.OriginExecutionID != "")) &&
 			(currentHead.UnresolvedReason == contracts.GateReasonPartial || currentHead.UnresolvedReason == contracts.GateReasonPartiallyReverted) &&
 			(currentHead.UnresolvedExecutionID == "" || currentHead.UnresolvedExecutionID == plan.OriginExecutionID)
 		if !isRecovery {
@@ -703,7 +705,9 @@ func (r *PlatformRevalidator) Revalidate(
 			return err
 		}
 		if exists {
-			isRecovery := (plan.Direction == contracts.DirectionResume || plan.Direction == contracts.DirectionCompensate) &&
+			isRecovery := (plan.Direction == contracts.DirectionResume ||
+				plan.Direction == contracts.DirectionCompensate ||
+				((plan.Direction == contracts.DirectionApply || plan.Direction == contracts.DirectionForward) && plan.OriginExecutionID != "")) &&
 				(gateRec.Reason == contracts.GateReasonPartial || gateRec.Reason == contracts.GateReasonPartiallyReverted) &&
 				(gateRec.ExecutionID == "" || gateRec.ExecutionID == plan.OriginExecutionID)
 			if !isRecovery {
