@@ -28,7 +28,7 @@ func TestPostgresDatabaseWithRealGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !grantTable.Valid {
-		t.Skip("I2 pending: platform migration 0005 with real group_database_access is not available")
+		t.Fatal("group_database_access table missing after migration 0005 applied")
 	}
 	target, cfg, schema := integrationDatabase(t, "TARGET_TEST_DATABASE_URL")
 	if _, err := target.ExecContext(ctx, `CREATE TABLE sample (id integer PRIMARY KEY, label text); INSERT INTO sample VALUES (1, 'example')`); err != nil {

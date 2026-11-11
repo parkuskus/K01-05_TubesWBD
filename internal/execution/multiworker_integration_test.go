@@ -328,6 +328,7 @@ func TestPostgresMultiWorkerAdvisoryLockContentionWithAliases(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	_, _ = targetDB.ExecContext(ctx, "DROP SCHEMA IF EXISTS if3110_platform CASCADE")
 	if err := EnsureTargetSchemaV2OnExecer(ctx, targetDB); err != nil {
 		t.Fatalf("EnsureTargetSchemaV2OnExecer: %v", err)
 	}
@@ -348,11 +349,12 @@ func TestPostgresMultiWorkerAdvisoryLockContentionWithAliases(t *testing.T) {
 		t, ctx, platformDB, "alias-2", 2, contracts.ModeNormal, contracts.DirectionApply,
 		fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY);", tbl2),
 		fmt.Sprintf("DROP TABLE %s;", tbl2),
-		string(plan1.MigrationID), contracts.BatchConfig{},
+		string(plan1.ExecutionID), contracts.BatchConfig{},
 	)
 
 	t.Cleanup(func() {
-		_, _ = targetDB.ExecContext(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS %s, %s;", tbl1, tbl2))
+		_, _ = targetDB.ExecContext(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS %s, %s CASCADE;", tbl1, tbl2))
+		_, _ = targetDB.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS if3110_platform CASCADE")
 	})
 
 	if _, err := jobStore.Publish(ctx, jobs.PublishInput{Plan: plan1, IdempotencyKey: "idem-mw-1"}); err != nil {

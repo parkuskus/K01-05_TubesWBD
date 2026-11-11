@@ -211,6 +211,7 @@ func TestPostgresLostCommitAcknowledgementReconciliationEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	_, _ = targetDB.ExecContext(ctx, "DROP SCHEMA IF EXISTS if3110_platform CASCADE")
 	if err := EnsureBatchSchemaOnExecer(ctx, targetDB); err != nil {
 		t.Fatalf("EnsureBatchSchemaOnExecer: %v", err)
 	}
@@ -221,6 +222,7 @@ func TestPostgresLostCommitAcknowledgementReconciliationEndToEnd(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_, _ = targetDB.ExecContext(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS %s;", tbl))
+		_, _ = targetDB.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS if3110_platform CASCADE")
 	})
 
 	jobStore := jobs.NewPostgresJobStore(platformDB).WithDefaultMaxRetries(3)
@@ -345,6 +347,7 @@ func TestPostgresMidBatchCrashAndUnsafeCompensationEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	_, _ = targetDB.ExecContext(ctx, "DROP SCHEMA IF EXISTS if3110_platform CASCADE")
 	if err := EnsureBatchSchemaOnExecer(ctx, targetDB); err != nil {
 		t.Fatalf("EnsureBatchSchemaOnExecer: %v", err)
 	}
@@ -367,6 +370,7 @@ func TestPostgresMidBatchCrashAndUnsafeCompensationEndToEnd(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_, _ = targetDB.ExecContext(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS %s;", tbl))
+		_, _ = targetDB.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS if3110_platform CASCADE")
 	})
 
 	jobStore := jobs.NewPostgresJobStore(platformDB)
