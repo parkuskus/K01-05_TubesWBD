@@ -37,6 +37,7 @@ type fakeBatchEngineDB struct {
 	failOnCheckpointBatchNo int
 	failBatchErr            error
 	compensatedBatchOrder   []int
+	onBeforeLockTargetRows  func(execID string, batchNo int)
 
 	inTx               bool
 	stagedTableRows    map[int64]fakeBatchRowData
@@ -336,22 +337,31 @@ func (c *fakeBatchEngineConn) ExecContext(_ context.Context, query string, args 
 		return driver.RowsAffected(1), nil
 
 	case strings.HasPrefix(trimmed, "INSERT INTO if3110_platform.migration_history_v2"):
+		var revertsExecID contracts.ExecutionID
+		var committedAt time.Time
+		if len(args) == 15 {
+			revertsExecID = contracts.ExecutionID(args[13].Value.(string))
+			committedAt = args[14].Value.(time.Time)
+		} else {
+			committedAt = args[13].Value.(time.Time)
+		}
 		ev := contracts.CommitHistoryEvent{
-			ID:           int64(len(db.stagedHistory) + 1),
-			ExecutionID:  contracts.ExecutionID(args[0].Value.(string)),
-			JobID:        contracts.JobID(args[1].Value.(string)),
-			RequestID:    contracts.OperationRequestID(args[2].Value.(string)),
-			MigrationID:  contracts.MigrationID(args[3].Value.(string)),
-			RevisionID:   contracts.RevisionID(args[4].Value.(string)),
-			Version:      args[5].Value.(int64),
-			Direction:    contracts.OperationDirection(args[6].Value.(string)),
-			Mode:         contracts.ExecutionMode(args[7].Value.(string)),
-			ExecutedSQL:  args[8].Value.(string),
-			PlanChecksum: args[9].Value.(string),
-			ActorID:      contracts.UserID(args[10].Value.(string)),
-			HeadBefore:   contracts.ExecutionID(args[11].Value.(string)),
-			HeadAfter:    contracts.ExecutionID(args[12].Value.(string)),
-			CommittedAt:  args[13].Value.(time.Time),
+			ID:                 int64(len(db.stagedHistory) + 1),
+			ExecutionID:        contracts.ExecutionID(args[0].Value.(string)),
+			JobID:              contracts.JobID(args[1].Value.(string)),
+			RequestID:          contracts.OperationRequestID(args[2].Value.(string)),
+			MigrationID:        contracts.MigrationID(args[3].Value.(string)),
+			RevisionID:         contracts.RevisionID(args[4].Value.(string)),
+			Version:            args[5].Value.(int64),
+			Direction:          contracts.OperationDirection(args[6].Value.(string)),
+			Mode:               contracts.ExecutionMode(args[7].Value.(string)),
+			ExecutedSQL:        args[8].Value.(string),
+			PlanChecksum:       args[9].Value.(string),
+			ActorID:            contracts.UserID(args[10].Value.(string)),
+			HeadBefore:         contracts.ExecutionID(args[11].Value.(string)),
+			HeadAfter:          contracts.ExecutionID(args[12].Value.(string)),
+			RevertsExecutionID: revertsExecID,
+			CommittedAt:        committedAt,
 		}
 		db.stagedHistory = append(db.stagedHistory, ev)
 		return driver.RowsAffected(1), nil
@@ -505,24 +515,65 @@ func (c *fakeBatchEngineConn) QueryContext(_ context.Context, query string, args
 		}
 		return &fakeTargetStateRows{head: head}, nil
 
-	case strings.Contains(trimmed, "FROM if3110_platform.batch_recovery_rows r") &&
-		strings.Contains(trimmed, "LEFT JOIN"):
+	case strings.HasPrefix(trimmed, "SELECT head_before FROM if3110_platform.migration_history_v2"):
+		targetExecID := contracts.ExecutionID(args[0].Value.(string))
+		hist := db.history
+		if db.inTx {
+			hist = db.stagedHistory
+		}
+		for _, ev := range hist {
+			if ev.ExecutionID == targetExecID {
+				return &lockSingleValueRows{col: "head_before", val: string(ev.HeadBefore)}, nil
+			}
+		}
+		return &fakeEmptyRows{cols: []string{"head_before"}}, nil
+
+	case strings.HasPrefix(trimmed, "SELECT migration_id, version FROM if3110_platform.migration_history_v2"):
+		targetExecID := contracts.ExecutionID(args[0].Value.(string))
+		hist := db.history
+		if db.inTx {
+			hist = db.stagedHistory
+		}
+		for _, ev := range hist {
+			if ev.ExecutionID == targetExecID {
+				return &fakeMigVersionRows{migID: string(ev.MigrationID), version: ev.Version}, nil
+			}
+		}
+		return &fakeEmptyRows{cols: []string{"migration_id", "version"}}, nil
+
+	case strings.Contains(trimmed, "SELECT row_id") &&
+		strings.Contains(trimmed, "FROM if3110_platform.batch_recovery_rows"):
 		execID := args[0].Value.(string)
 		batchNo := int(args[1].Value.(int64))
+		recRows := db.stagedRecoveryRows[execID][batchNo]
+		ids := make([]int64, 0, len(recRows))
+		for _, r := range recRows {
+			ids = append(ids, r.RowID)
+		}
+		return &fakeInt64Rows{vals: ids}, nil
+
+	case strings.Contains(trimmed, "FROM if3110_platform.batch_recovery_rows r") &&
+		strings.Contains(trimmed, "JOIN") &&
+		strings.Contains(trimmed, "FOR UPDATE OF r, t"):
+		execID := args[0].Value.(string)
+		batchNo := int(args[1].Value.(int64))
+		if db.onBeforeLockTargetRows != nil {
+			db.onBeforeLockTargetRows(execID, batchNo)
+		}
 		recRows := db.stagedRecoveryRows[execID][batchNo]
 		var verifyRows []fakeCompVerifyRow
 		for _, r := range recRows {
 			cur, exists := db.stagedTableRows[r.RowID]
-			var curJSON []byte
-			if exists {
-				curJSON, _ = json.Marshal(cur)
+			if !exists {
+				continue
 			}
+			curJSON, _ := json.Marshal(cur)
 			verifyRows = append(verifyRows, fakeCompVerifyRow{
 				rowID:       r.RowID,
 				beforeData:  r.BeforeData,
 				afterData:   r.AfterData,
 				currentData: curJSON,
-				exists:      exists,
+				exists:      true,
 			})
 		}
 		return &fakeCompVerifyRows{rows: verifyRows}, nil
@@ -635,7 +686,7 @@ func sampleBatchPlan(direction contracts.OperationDirection) contracts.Execution
 			BatchSize:        2,
 		},
 	}
-	if direction == contracts.DirectionResume || direction == contracts.DirectionCompensate {
+	if direction == contracts.DirectionResume || direction == contracts.DirectionCompensate || direction == contracts.DirectionRollback {
 		p.OriginExecutionID = "exec-batch-1"
 		p.ExecutionID = "exec-batch-recovery"
 	}

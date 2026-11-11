@@ -178,6 +178,51 @@ func (e *BatchExecutor) ExecuteBatchCompensation(ctx context.Context, env Execut
 		}, nil
 	}
 
+	// Idempotent replay: if this compensation/rollback execution already committed FINALIZE, return SUCCESS.
+	if proof, found, err := LookupCommitProof(ctx, env.Conn, plan.ExecutionID, CommitPhaseFinalize, 0); err == nil && found {
+		if e.gates != nil {
+			_ = e.gates.ClearGate(ctx, env.Claimed.Job.DatabaseID)
+		}
+		return ExecutionResult{
+			JobStatus:     contracts.JobStatusSuccess,
+			AttemptStatus: contracts.AttemptStatusCommitted,
+			ExecutedSQL:   proof.ExecutedSQL,
+		}, nil
+	}
+
+	// Verify active head state when rolling back a completed batch migration.
+	if plan.Direction == contracts.DirectionRollback {
+		head, err := ReadActiveHead(ctx, env.Conn)
+		if err != nil {
+			return ExecutionResult{
+				JobStatus:     contracts.JobStatusFailed,
+				AttemptStatus: contracts.AttemptStatusRolledBack,
+				ExecutedSQL:   plan.DownSQL,
+				ErrorCode:     extractSQLState(err, "ROLLBACK_READ_HEAD_ERROR"),
+				ErrorMessage:  SanitizeExecutionError(err),
+			}, nil
+		}
+		if head.UnresolvedReason != "" &&
+			!(head.UnresolvedReason == contracts.GateReasonPartiallyReverted && head.UnresolvedExecutionID == originID) {
+			return ExecutionResult{
+				JobStatus:     contracts.JobStatusBlocked,
+				AttemptStatus: contracts.AttemptStatusRolledBack,
+				ExecutedSQL:   plan.DownSQL,
+				ErrorCode:     "EXECUTION_GATE_BLOCKED",
+				ErrorMessage:  contracts.ErrExecutionGateBlocked.Error(),
+			}, nil
+		}
+		if head.ExecutionID != originID {
+			return ExecutionResult{
+				JobStatus:     contracts.JobStatusFailed,
+				AttemptStatus: contracts.AttemptStatusRolledBack,
+				ExecutedSQL:   plan.DownSQL,
+				ErrorCode:     "HEAD_MISMATCH",
+				ErrorMessage:  contracts.ErrHeadMismatch.Error(),
+			}, nil
+		}
+	}
+
 	ckpt, found, err := ReadBatchCheckpoint(ctx, env.Conn, originID)
 	if err != nil {
 		return ExecutionResult{
@@ -402,6 +447,37 @@ func verifyBatchPostImagesInTx(
 	quotedTable string,
 	quotedPK string,
 ) error {
+	// 1. Lock the batch's recovery rows in ascending row_id order and record expected row IDs.
+	const expectedRowsSQL = `
+		SELECT row_id
+		FROM if3110_platform.batch_recovery_rows
+		WHERE execution_id = $1
+		  AND batch_no = $2
+		ORDER BY row_id ASC
+		FOR UPDATE
+	`
+	expectedRows, err := tx.QueryContext(ctx, expectedRowsSQL, string(originID), batchNo)
+	if err != nil {
+		return err
+	}
+	var expectedRowIDs []int64
+	for expectedRows.Next() {
+		var rowID int64
+		if err := expectedRows.Scan(&rowID); err != nil {
+			_ = expectedRows.Close()
+			return err
+		}
+		expectedRowIDs = append(expectedRowIDs, rowID)
+	}
+	if err := expectedRows.Err(); err != nil {
+		_ = expectedRows.Close()
+		return err
+	}
+	_ = expectedRows.Close()
+
+	// 2. Lock BOTH the recovery rows (r) AND the live target rows (t) via INNER JOIN ... FOR UPDATE OF r, t.
+	// Under PostgreSQL READ COMMITTED, FOR UPDATE OF r, t waits for any in-flight concurrent transaction
+	// modifying t to finish and re-evaluates to_jsonb(t) before returning the locked row.
 	verifySQL := fmt.Sprintf(
 		`SELECT
 			r.row_id,
@@ -409,11 +485,11 @@ func verifyBatchPostImagesInTx(
 			r.after_data,
 			to_jsonb(t) AS current_data
 		 FROM if3110_platform.batch_recovery_rows r
-		 LEFT JOIN %s.%s t ON t.%s::bigint = r.row_id
+		 JOIN %s.%s t ON t.%s::bigint = r.row_id
 		 WHERE r.execution_id = $1
 		   AND r.batch_no = $2
 		 ORDER BY r.row_id ASC
-		 FOR UPDATE OF r`,
+		 FOR UPDATE OF r, t`,
 		quotedSchema,
 		quotedTable,
 		quotedPK,
@@ -427,6 +503,7 @@ func verifyBatchPostImagesInTx(
 		_ = rows.Close()
 	}()
 
+	verifiedRowIDs := make(map[int64]bool, len(expectedRowIDs))
 	for rows.Next() {
 		var (
 			rowID       int64
@@ -440,8 +517,19 @@ func verifyBatchPostImagesInTx(
 		if len(currentData) == 0 || !jsonValuesEqual(afterData, currentData) {
 			return fmt.Errorf("%w (batch %d, row_id %d)", ErrUnsafeBatchCompensation, batchNo, rowID)
 		}
+		verifiedRowIDs[rowID] = true
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	// 3. Any expected row missing from the INNER JOIN was deleted externally.
+	for _, expectedID := range expectedRowIDs {
+		if !verifiedRowIDs[expectedID] {
+			return fmt.Errorf("%w (batch %d, row_id %d)", ErrUnsafeBatchCompensation, batchNo, expectedID)
+		}
+	}
+	return nil
 }
 
 func jsonValuesEqual(a, b []byte) bool {
@@ -472,27 +560,36 @@ func (e *BatchExecutor) haltOnCompensationBoundary(
 		baseCtx = context.WithoutCancel(ctx)
 	}
 
+	plan := env.Claimed.Job.Plan
 	gateReason := contracts.GateReasonPartial
 	jobStatus := contracts.JobStatusPartial
+	shouldSetGate := true
+
 	if compensatedBatches > 0 {
 		gateReason = contracts.GateReasonPartiallyReverted
 		jobStatus = contracts.JobStatusPartiallyReverted
-	}
-	if errCode == "UNSAFE_BATCH_COMPENSATION" && compensatedBatches == 0 {
+	} else if plan.Direction == contracts.DirectionRollback {
+		// Rolling back a completed SUCCESS migration failed on the first down-batch
+		// before any batch was reverted; the target DB remains cleanly at active_head.
+		shouldSetGate = false
+		jobStatus = contracts.JobStatusFailed
+	} else if errCode == "UNSAFE_BATCH_COMPENSATION" {
 		jobStatus = contracts.JobStatusFailed
 	}
 
-	if e.gates != nil {
-		_ = e.gates.SetGate(
-			baseCtx,
-			env.Claimed.Job.DatabaseID,
-			originID,
-			env.Claimed.Job.ID,
-			gateReason,
-			errMsg,
-		)
+	if shouldSetGate {
+		if e.gates != nil {
+			_ = e.gates.SetGate(
+				baseCtx,
+				env.Claimed.Job.DatabaseID,
+				originID,
+				env.Claimed.Job.ID,
+				gateReason,
+				errMsg,
+			)
+		}
+		_ = SetTargetMigrationGate(baseCtx, env.Conn, originID, gateReason)
 	}
-	_ = SetTargetMigrationGate(baseCtx, env.Conn, originID, gateReason)
 
 	remainingBatches := totalCommittedBatches - compensatedBatches
 	if remainingBatches < 0 {
@@ -519,6 +616,8 @@ func (e *BatchExecutor) finalizeBatchCompensation(
 	compensatedBatches int,
 	totalScopeRows int64,
 ) (ExecutionResult, error) {
+	plan := env.Claimed.Job.Plan
+
 	tx, err := env.Conn.BeginTx(ctx, nil)
 	if err != nil {
 		return e.haltOnCompensationBoundary(
@@ -537,6 +636,33 @@ func (e *BatchExecutor) finalizeBatchCompensation(
 	defer func() {
 		_ = tx.Rollback()
 	}()
+
+	if proof, found, err := LookupCommitProof(ctx, tx, plan.ExecutionID, CommitPhaseFinalize, 0); err != nil {
+		return e.haltOnCompensationBoundary(
+			ctx,
+			env,
+			originID,
+			downSQL,
+			compensatedBatches,
+			compensatedBatches,
+			0,
+			totalScopeRows,
+			extractSQLState(err, "COMPENSATE_FINALIZE_PROOF_ERROR"),
+			SanitizeExecutionError(err),
+		)
+	} else if found {
+		if e.gates != nil {
+			_ = e.gates.ClearGate(ctx, env.Claimed.Job.DatabaseID)
+		}
+		return ExecutionResult{
+			JobStatus:        contracts.JobStatusSuccess,
+			AttemptStatus:    contracts.AttemptStatusCommitted,
+			ExecutedSQL:      proof.ExecutedSQL,
+			CommittedBatches: 0,
+			CommittedRows:    0,
+			TotalScopeRows:   totalScopeRows,
+		}, nil
+	}
 
 	currentHead, err := lockAndReadMigrationState(ctx, tx)
 	if err != nil {
@@ -559,13 +685,33 @@ func (e *BatchExecutor) finalizeBatchCompensation(
 		now = e.now().UTC()
 	}
 
-	const clearGateStateSQL = `
-		UPDATE if3110_platform.database_migration_state
-		SET unresolved_execution_id = '',
-		    unresolved_reason = ''
-		WHERE singleton_id = 1
+	const insertFinalizeProofSQL = `
+		INSERT INTO if3110_platform.execution_commits (
+			execution_id,
+			phase,
+			batch_no,
+			attempt_id,
+			executed_sql,
+			affected_rows,
+			cursor_after,
+			actor_id,
+			committed_at
+		) VALUES (
+			$1, $2, 0, $3, $4, $5, $6, $7, $8
+		)
 	`
-	if _, err := tx.ExecContext(ctx, clearGateStateSQL); err != nil {
+	if _, err := tx.ExecContext(
+		ctx,
+		insertFinalizeProofSQL,
+		string(plan.ExecutionID),
+		string(CommitPhaseFinalize),
+		string(env.Claimed.Attempt.ID),
+		downSQL,
+		totalScopeRows,
+		"0",
+		string(plan.ActorID),
+		now,
+	); err != nil {
 		return e.haltOnCompensationBoundary(
 			ctx,
 			env,
@@ -575,9 +721,144 @@ func (e *BatchExecutor) finalizeBatchCompensation(
 			compensatedBatches,
 			0,
 			totalScopeRows,
-			extractSQLState(err, "COMPENSATE_CLEAR_GATE_ERROR"),
+			extractSQLState(err, "COMPENSATE_FINALIZE_INSERT_PROOF_ERROR"),
 			SanitizeExecutionError(err),
 		)
+	}
+
+	// Determine whether we are rolling back a finalized migration (which advanced active_head to originID)
+	// vs compensating an incomplete PARTIAL migration (where active_head stayed at the pre-batch position).
+	isRollbackOfCommittedHead := plan.Direction == contracts.DirectionRollback ||
+		(originID != "" && currentHead.ExecutionID == originID)
+
+	if isRollbackOfCommittedHead {
+		prevMigID, prevExecID, prevVersion, err := resolveRollbackTargetHead(ctx, tx, originID)
+		if err != nil {
+			return e.haltOnCompensationBoundary(
+				ctx,
+				env,
+				originID,
+				downSQL,
+				compensatedBatches,
+				compensatedBatches,
+				0,
+				totalScopeRows,
+				extractSQLState(err, "ROLLBACK_HEAD_LOOKUP_ERROR"),
+				SanitizeExecutionError(err),
+			)
+		}
+
+		planChecksum := strings.TrimSpace(plan.PlanChecksum)
+		if planChecksum == "" {
+			planChecksum = plan.ComputeChecksum()
+		}
+
+		const insertRollbackHistorySQL = `
+			INSERT INTO if3110_platform.migration_history_v2 (
+				execution_id,
+				job_id,
+				request_id,
+				migration_id,
+				revision_id,
+				version,
+				direction,
+				mode,
+				executed_sql,
+				plan_checksum,
+				actor_id,
+				head_before,
+				head_after,
+				reverts_execution_id,
+				committed_at
+			) VALUES (
+				$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
+			)
+		`
+		if _, err := tx.ExecContext(
+			ctx,
+			insertRollbackHistorySQL,
+			string(plan.ExecutionID),
+			string(env.Claimed.Job.ID),
+			string(plan.RequestID),
+			string(plan.MigrationID),
+			string(plan.RevisionID),
+			plan.Version,
+			string(contracts.DirectionRollback),
+			string(contracts.ModeBatch),
+			downSQL,
+			planChecksum,
+			string(plan.ActorID),
+			string(originID),
+			prevExecID,
+			string(originID),
+			now,
+		); err != nil {
+			return e.haltOnCompensationBoundary(
+				ctx,
+				env,
+				originID,
+				downSQL,
+				compensatedBatches,
+				compensatedBatches,
+				0,
+				totalScopeRows,
+				extractSQLState(err, "ROLLBACK_FINALIZE_HISTORY_ERROR"),
+				SanitizeExecutionError(err),
+			)
+		}
+
+		const revertHeadStateSQL = `
+			UPDATE if3110_platform.database_migration_state
+			SET active_head_migration_id = $1,
+			    active_head_execution_id = $2,
+			    active_head_version = $3,
+			    unresolved_execution_id = '',
+			    unresolved_reason = '',
+			    updated_at = $4
+			WHERE singleton_id = 1
+		`
+		if _, err := tx.ExecContext(
+			ctx,
+			revertHeadStateSQL,
+			prevMigID,
+			prevExecID,
+			prevVersion,
+			now,
+		); err != nil {
+			return e.haltOnCompensationBoundary(
+				ctx,
+				env,
+				originID,
+				downSQL,
+				compensatedBatches,
+				compensatedBatches,
+				0,
+				totalScopeRows,
+				extractSQLState(err, "ROLLBACK_FINALIZE_STATE_UPDATE_ERROR"),
+				SanitizeExecutionError(err),
+			)
+		}
+	} else {
+		const clearGateStateSQL = `
+			UPDATE if3110_platform.database_migration_state
+			SET unresolved_execution_id = '',
+			    unresolved_reason = ''
+			WHERE singleton_id = 1
+		`
+		if _, err := tx.ExecContext(ctx, clearGateStateSQL); err != nil {
+			return e.haltOnCompensationBoundary(
+				ctx,
+				env,
+				originID,
+				downSQL,
+				compensatedBatches,
+				compensatedBatches,
+				0,
+				totalScopeRows,
+				extractSQLState(err, "COMPENSATE_CLEAR_GATE_ERROR"),
+				SanitizeExecutionError(err),
+			)
+		}
 	}
 
 	const updateCheckpointDoneSQL = `
@@ -602,6 +883,22 @@ func (e *BatchExecutor) finalizeBatchCompensation(
 	}
 
 	if err := tx.Commit(); err != nil {
+		if ClassifyCommitError(err) == ErrorCategoryUnknownCommit {
+			if e.gates != nil {
+				_ = e.gates.SetGate(ctx, env.Claimed.Job.DatabaseID, plan.ExecutionID, env.Claimed.Job.ID, contracts.GateReasonUnknown, SanitizeExecutionError(err))
+			}
+			_ = SetTargetMigrationGate(ctx, env.Conn, plan.ExecutionID, contracts.GateReasonUnknown)
+			return ExecutionResult{
+				JobStatus:        contracts.JobStatusUnknown,
+				AttemptStatus:    contracts.AttemptStatusUnknown,
+				ExecutedSQL:      downSQL,
+				ErrorCode:        extractSQLState(err, "COMPENSATE_FINALIZE_COMMIT_UNKNOWN"),
+				ErrorMessage:     SanitizeExecutionError(err),
+				CommittedBatches: 0,
+				CommittedRows:    0,
+				TotalScopeRows:   totalScopeRows,
+			}, nil
+		}
 		return e.haltOnCompensationBoundary(
 			ctx,
 			env,
@@ -616,7 +913,6 @@ func (e *BatchExecutor) finalizeBatchCompensation(
 		)
 	}
 
-	_ = currentHead
 	if e.gates != nil {
 		_ = e.gates.ClearGate(ctx, env.Claimed.Job.DatabaseID)
 	}
