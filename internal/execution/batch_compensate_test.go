@@ -256,3 +256,188 @@ func TestBatchCompensateAbortsOnExternalPostImageModificationOrIrreversible(t *t
 			engine.compensatedBatchOrder)
 	}
 }
+
+func TestBatchCompensateLocksTargetRowsAndDetectsConcurrentWriteAndDeletion(t *testing.T) {
+	// F01: Verify that verifyBatchPostImagesInTx locks target rows with FOR UPDATE OF r, t
+	// so an in-flight concurrent write or row deletion that commits while acquiring row locks
+	// on t is detected and rejected with UNSAFE_BATCH_COMPENSATION.
+	engine := newFakeBatchEngineDB(map[int64]string{
+		10: "PENDING",
+		20: "PENDING",
+		30: "PENDING",
+		40: "PENDING",
+		50: "PENDING",
+	})
+	engine.failOnBatchNo = 3
+	engine.failBatchErr = errors.New("simulated batch 3 failure")
+
+	sqlDB := sql.OpenDB(fakeBatchEngineConnector{db: engine})
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	ctx := context.Background()
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	gates := newMemoryGateStore()
+	batchExec := NewBatchExecutor(gates, nil)
+
+	applyPlan := sampleBatchPlan(contracts.DirectionApply)
+	envApply := buildExecutionEnv(conn, applyPlan, "job-batch-up", "att-batch-up")
+	_, _ = batchExec.Execute(ctx, envApply)
+
+	// 1. Simulate an in-flight external transaction that commits a modification to row 30
+	// after the compensation transaction begins, right as FOR UPDATE OF r, t acquires the lock on t.
+	engine.onBeforeLockTargetRows = func(_ string, batchNo int) {
+		if batchNo == 2 {
+			engine.stagedTableRows[30] = fakeBatchRowData{ID: 30, Status: "CONCURRENT_EXTERNAL_COMMIT"}
+		}
+	}
+
+	compPlan := sampleBatchPlan(contracts.DirectionCompensate)
+	envComp := buildExecutionEnv(conn, compPlan, "job-batch-concurrent-write", "att-batch-concurrent-write")
+	resComp, err := batchExec.Execute(ctx, envComp)
+	if err != nil {
+		t.Fatalf("Execute(COMPENSATE concurrent write) error = %v", err)
+	}
+	if resComp.JobStatus != contracts.JobStatusFailed || resComp.ErrorCode != "UNSAFE_BATCH_COMPENSATION" {
+		t.Fatalf("concurrent write compensation result = %+v, want FAILED / UNSAFE_BATCH_COMPENSATION", resComp)
+	}
+	if !strings.Contains(resComp.ErrorMessage, "batch 2, row_id 30") {
+		t.Fatalf("expected error message to cite batch 2, row_id 30, got %q", resComp.ErrorMessage)
+	}
+
+	// 2. Simulate an external deletion of row 40 (so INNER JOIN ... FOR UPDATE OF r, t returns fewer rows).
+	engine.onBeforeLockTargetRows = nil
+	delete(engine.tableRows, 40)
+
+	envCompDel := buildExecutionEnv(conn, compPlan, "job-batch-deleted-row", "att-batch-deleted-row")
+	resCompDel, err := batchExec.Execute(ctx, envCompDel)
+	if err != nil {
+		t.Fatalf("Execute(COMPENSATE deleted row) error = %v", err)
+	}
+	if resCompDel.JobStatus != contracts.JobStatusFailed || resCompDel.ErrorCode != "UNSAFE_BATCH_COMPENSATION" {
+		t.Fatalf("deleted row compensation result = %+v, want FAILED / UNSAFE_BATCH_COMPENSATION", resCompDel)
+	}
+	if !strings.Contains(resCompDel.ErrorMessage, "batch 2, row_id 40") {
+		t.Fatalf("expected error message to cite batch 2, row_id 40, got %q", resCompDel.ErrorMessage)
+	}
+}
+
+func TestBatchRollbackOfCompletedMigrationRevertsActiveHeadAndAppendsRollbackHistory(t *testing.T) {
+	// F02: When rolling back a completed SUCCESS batch migration (Direction == DirectionRollback),
+	// finalizeBatchCompensation must revert active_head to the previous head in database_migration_state,
+	// append a ROLLBACK event to migration_history_v2, and record a FINALIZE proof in execution_commits.
+	engine := newFakeBatchEngineDB(map[int64]string{
+		10: "PENDING",
+		20: "PENDING",
+		30: "PENDING",
+		40: "PENDING",
+		50: "PENDING",
+	})
+	engine.head = contracts.ActiveHeadState{
+		MigrationID: "mig-prev-0",
+		ExecutionID: "exec-prev-0",
+		Version:     1,
+	}
+	engine.history = []contracts.CommitHistoryEvent{
+		{
+			ID:          1,
+			ExecutionID: "exec-prev-0",
+			MigrationID: "mig-prev-0",
+			Version:     1,
+			Direction:   contracts.DirectionApply,
+			Mode:        contracts.ModeNormal,
+			HeadBefore:  "",
+			HeadAfter:   "exec-prev-0",
+		},
+	}
+
+	sqlDB := sql.OpenDB(fakeBatchEngineConnector{db: engine})
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	ctx := context.Background()
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	gates := newMemoryGateStore()
+	batchExec := NewBatchExecutor(gates, nil)
+
+	// 1. Apply batch migration v2 to completion (SUCCESS).
+	applyPlan := sampleBatchPlan(contracts.DirectionApply)
+	applyPlan.Version = 2
+	applyPlan.ExpectedActiveHead = "exec-prev-0"
+	applyPlan.PlanChecksum = applyPlan.ComputeChecksum()
+
+	envApply := buildExecutionEnv(conn, applyPlan, "job-batch-v2-apply", "att-batch-v2-apply")
+	resApply, err := batchExec.Execute(ctx, envApply)
+	if err != nil {
+		t.Fatalf("Execute(APPLY) error = %v", err)
+	}
+	if resApply.JobStatus != contracts.JobStatusSuccess {
+		t.Fatalf("Execute(APPLY) status = %s, want SUCCESS", resApply.JobStatus)
+	}
+	if engine.head.ExecutionID != "exec-batch-1" || engine.head.Version != 2 {
+		t.Fatalf("active_head after APPLY = %+v, want exec-batch-1 (v2)", engine.head)
+	}
+
+	// 2. Roll back the completed batch migration (DirectionRollback).
+	rollbackPlan := sampleBatchPlan(contracts.DirectionRollback)
+	rollbackPlan.ExecutionID = "exec-batch-rollback-1"
+	rollbackPlan.OriginExecutionID = "exec-batch-1"
+	rollbackPlan.Version = 2
+	rollbackPlan.ExpectedActiveHead = "exec-batch-1"
+	rollbackPlan.PlanChecksum = rollbackPlan.ComputeChecksum()
+
+	envRollback := buildExecutionEnv(conn, rollbackPlan, "job-batch-v2-rollback", "att-batch-v2-rollback")
+	resRollback, err := batchExec.Execute(ctx, envRollback)
+	if err != nil {
+		t.Fatalf("Execute(ROLLBACK) error = %v", err)
+	}
+	if resRollback.JobStatus != contracts.JobStatusSuccess || resRollback.AttemptStatus != contracts.AttemptStatusCommitted {
+		t.Fatalf("Execute(ROLLBACK) result = %+v, want SUCCESS/COMMITTED", resRollback)
+	}
+
+	// Verify all 3 batches were reverted in reverse order (3, 2, 1) and rows restored to PENDING.
+	wantOrder := []int{3, 2, 1}
+	if !reflect.DeepEqual(engine.compensatedBatchOrder, wantOrder) {
+		t.Fatalf("compensatedBatchOrder = %v, want %v", engine.compensatedBatchOrder, wantOrder)
+	}
+	for _, id := range []int64{10, 20, 30, 40, 50} {
+		if engine.tableRows[id].Status != "PENDING" {
+			t.Fatalf("row %d status after rollback = %q, want PENDING", id, engine.tableRows[id].Status)
+		}
+	}
+
+	// Verify active_head reverted to exec-prev-0 (mig-prev-0, version 1).
+	if engine.head.ExecutionID != "exec-prev-0" || engine.head.MigrationID != "mig-prev-0" || engine.head.Version != 1 {
+		t.Fatalf("active_head after batch ROLLBACK = %+v, want exec-prev-0 / mig-prev-0 / v1", engine.head)
+	}
+	if engine.head.UnresolvedExecutionID != "" || engine.head.UnresolvedReason != "" {
+		t.Fatalf("expected no unresolved gate after batch ROLLBACK, got %+v", engine.head)
+	}
+
+	// Verify ROLLBACK event was appended to migration_history_v2.
+	if len(engine.history) != 3 {
+		t.Fatalf("len(history) = %d, want 3 (v1 APPLY, v2 APPLY, v2 ROLLBACK)", len(engine.history))
+	}
+	rbEvent := engine.history[2]
+	if rbEvent.Direction != contracts.DirectionRollback ||
+		rbEvent.Mode != contracts.ModeBatch ||
+		rbEvent.ExecutionID != "exec-batch-rollback-1" ||
+		rbEvent.RevertsExecutionID != "exec-batch-1" ||
+		rbEvent.HeadBefore != "exec-batch-1" ||
+		rbEvent.HeadAfter != "exec-prev-0" {
+		t.Fatalf("unexpected batch rollback history event: %+v", rbEvent)
+	}
+
+	// Verify FINALIZE commit proof was written for exec-batch-rollback-1.
+	if _, ok := engine.proofs["exec-batch-rollback-1|FINALIZE|0"]; !ok {
+		t.Fatalf("expected FINALIZE commit proof for exec-batch-rollback-1 in execution_commits")
+	}
+}
