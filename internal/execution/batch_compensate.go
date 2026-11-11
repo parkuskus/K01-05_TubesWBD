@@ -254,7 +254,31 @@ func (e *BatchExecutor) ExecuteBatchCompensation(ctx context.Context, env Execut
 	}
 	compensatedBatches := ckpt.CompensatedBatches
 
+	boundaryRevalidator := e.boundaryRevalidator
+	if boundaryRevalidator == nil && env.BoundaryRevalidator != nil {
+		boundaryRevalidator = env.BoundaryRevalidator
+	}
+
 	for batchNo := startBatchNo; batchNo >= 1; batchNo-- {
+		// Live policy and approval revalidation at batch boundary (after at least one batch has been compensated, or when resuming partial compensation)
+		if (compensatedBatches > 0 || (ckpt.LastCompensatedBatch > 0 && batchNo < startBatchNo)) && boundaryRevalidator != nil {
+			if err := boundaryRevalidator.RevalidateAtBatchBoundary(ctx, env.Claimed.Job.Plan); err != nil {
+				code := contracts.ClassifyBoundaryRevalidationError(err)
+				return e.haltOnCompensationBoundary(
+					ctx,
+					env,
+					originID,
+					scopedDownSQL,
+					ckpt.CommittedBatches,
+					compensatedBatches,
+					ckpt.CommittedRows,
+					ckpt.TotalRows,
+					code,
+					err.Error(),
+				)
+			}
+		}
+
 		if ctx.Err() != nil || (e.shouldPause != nil && e.shouldPause(ctx, env.Claimed.Job.ID, batchNo)) {
 			return e.haltOnCompensationBoundary(
 				ctx,

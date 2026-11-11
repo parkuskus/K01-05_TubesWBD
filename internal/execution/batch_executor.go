@@ -37,10 +37,11 @@ type BatchPauseChecker func(ctx context.Context, jobID contracts.JobID, nextBatc
 // BatchExecutor orchestrates chunked keyset-paginated batch execution,
 // checkpointing, pause/resume, and partial failure gating on a target database.
 type BatchExecutor struct {
-	gates       GateStore
-	progress    JobProgressUpdater
-	shouldPause BatchPauseChecker
-	now         func() time.Time
+	gates               GateStore
+	progress            JobProgressUpdater
+	boundaryRevalidator contracts.BatchBoundaryRevalidator
+	shouldPause         BatchPauseChecker
+	now                 func() time.Time
 }
 
 // NewBatchExecutor creates a BatchExecutor with optional platform GateStore and
@@ -65,6 +66,13 @@ func (e *BatchExecutor) WithClock(now func() time.Time) *BatchExecutor {
 // to support safe pause/cancel at committed batch boundaries.
 func (e *BatchExecutor) WithPauseChecker(fn BatchPauseChecker) *BatchExecutor {
 	e.shouldPause = fn
+	return e
+}
+
+// WithBoundaryRevalidator configures a live policy, connection revision, and approval
+// revalidator invoked at committed batch boundaries (nextBatchNo > 1).
+func (e *BatchExecutor) WithBoundaryRevalidator(r contracts.BatchBoundaryRevalidator) *BatchExecutor {
+	e.boundaryRevalidator = r
 	return e
 }
 
@@ -388,8 +396,32 @@ func (e *BatchExecutor) ExecuteBatchUp(ctx context.Context, env ExecutionEnv) (E
 	committedRows := ckpt.CommittedRows
 	lastCursor := ckpt.LastCursor
 
+	boundaryRevalidator := e.boundaryRevalidator
+	if boundaryRevalidator == nil && env.BoundaryRevalidator != nil {
+		boundaryRevalidator = env.BoundaryRevalidator
+	}
+
 	for {
 		nextBatchNo := committedBatches + 1
+
+		// Live policy, connection revision, and approval revalidation at batch boundary (nextBatchNo > 1) before starting the next batch chunk.
+		if nextBatchNo > 1 && boundaryRevalidator != nil {
+			if err := boundaryRevalidator.RevalidateAtBatchBoundary(ctx, env.Claimed.Job.Plan); err != nil {
+				code := contracts.ClassifyBoundaryRevalidationError(err)
+				return e.haltOnPartialBoundary(
+					ctx,
+					env,
+					targetExecutionID,
+					scopedUpdateSQL,
+					committedBatches,
+					committedRows,
+					scope.TotalRows,
+					lastCursor,
+					code,
+					err.Error(),
+				)
+			}
+		}
 
 		// Check for cooperative pause/cancellation at a safe batch boundary BEFORE starting the next transaction.
 		if ctx.Err() != nil || (e.shouldPause != nil && e.shouldPause(ctx, env.Claimed.Job.ID, nextBatchNo)) {

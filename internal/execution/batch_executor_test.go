@@ -809,3 +809,222 @@ func TestBuildScopedBatchUpdateSQL(t *testing.T) {
 		}
 	}
 }
+
+func TestExecuteBatchUpHaltsAtBatchBoundaryOnPolicyVersionChange(t *testing.T) {
+	engine := newFakeBatchEngineDB(map[int64]string{
+		10: "PENDING",
+		20: "PENDING",
+		30: "PENDING",
+		40: "PENDING",
+		50: "PENDING",
+	})
+	sqlDB := sql.OpenDB(fakeBatchEngineConnector{db: engine})
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	ctx := context.Background()
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	gates := newMemoryGateStore()
+	progress := &recordingProgressUpdater{}
+
+	// Policy version advances after Batch 1 commits (detected at boundary of Batch 2)
+	boundaryCalls := 0
+	boundaryReval := contracts.BatchBoundaryRevalidatorFunc(func(ctx context.Context, plan contracts.ExecutionPlan) error {
+		boundaryCalls++
+		return contracts.ErrStalePolicyVersion
+	})
+
+	batchExec := NewBatchExecutor(gates, progress).WithBoundaryRevalidator(boundaryReval)
+
+	plan := sampleBatchPlan(contracts.DirectionApply)
+	env := buildExecutionEnv(conn, plan, "job-batch-stale-policy", "att-batch-1")
+
+	res, err := batchExec.ExecuteBatchUp(ctx, env)
+	if err != nil {
+		t.Fatalf("ExecuteBatchUp() error = %v", err)
+	}
+
+	// Must halt cleanly as PARTIAL with STALE_POLICY_VERSION error code
+	if res.JobStatus != contracts.JobStatusPartial || res.AttemptStatus != contracts.AttemptStatusFailed {
+		t.Fatalf("res = %+v, want JobStatus=PARTIAL, AttemptStatus=FAILED", res)
+	}
+	if res.ErrorCode != "STALE_POLICY_VERSION" {
+		t.Fatalf("res.ErrorCode = %q, want STALE_POLICY_VERSION", res.ErrorCode)
+	}
+	if res.CommittedBatches != 1 || res.CommittedRows != 2 || res.LastCommittedCursor != "20" {
+		t.Fatalf("unexpected batch counters: %+v, want CommittedBatches=1, CommittedRows=2, LastCursor=20", res)
+	}
+	if boundaryCalls != 1 {
+		t.Fatalf("boundaryCalls = %d, want 1", boundaryCalls)
+	}
+
+	// Platform gate must be set to PARTIAL
+	gate, exists, err := gates.GetGate(ctx, env.Claimed.Job.DatabaseID)
+	if err != nil || !exists {
+		t.Fatalf("expected platform gate set, exists=%v err=%v", exists, err)
+	}
+	if gate.Reason != contracts.GateReasonPartial {
+		t.Fatalf("gate.Reason = %v, want PARTIAL", gate.Reason)
+	}
+
+	// Target migration state must be set to PARTIAL
+	if engine.head.UnresolvedReason != contracts.GateReasonPartial {
+		t.Fatalf("head.UnresolvedReason = %v, want PARTIAL", engine.head.UnresolvedReason)
+	}
+
+	// Only rows 10 & 20 should be updated; rows 30, 40, 50 remain PENDING
+	for _, id := range []int64{10, 20} {
+		if engine.tableRows[id].Status != "MIGRATED" {
+			t.Fatalf("row %d status = %q, want MIGRATED", id, engine.tableRows[id].Status)
+		}
+	}
+	for _, id := range []int64{30, 40, 50} {
+		if engine.tableRows[id].Status != "PENDING" {
+			t.Fatalf("row %d status = %q, want PENDING", id, engine.tableRows[id].Status)
+		}
+	}
+
+	// Active head must NOT be updated because migration did not finish
+	if engine.head.ExecutionID == "exec-batch-1" {
+		t.Fatalf("head should not be advanced on partial execution")
+	}
+}
+
+func TestExecuteBatchUpHaltsAtBatchBoundaryOnGroupLeaderRevocation(t *testing.T) {
+	engine := newFakeBatchEngineDB(map[int64]string{
+		10: "PENDING",
+		20: "PENDING",
+		30: "PENDING",
+	})
+	sqlDB := sql.OpenDB(fakeBatchEngineConnector{db: engine})
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	ctx := context.Background()
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	gates := newMemoryGateStore()
+	progress := &recordingProgressUpdater{}
+
+	// Group leader revoked after Batch 1 commits -> APPROVAL_INVALIDATED at boundary
+	boundaryReval := contracts.BatchBoundaryRevalidatorFunc(func(ctx context.Context, plan contracts.ExecutionPlan) error {
+		return contracts.ErrApprovalInvalidated
+	})
+
+	batchExec := NewBatchExecutor(gates, progress).WithBoundaryRevalidator(boundaryReval)
+
+	plan := sampleBatchPlan(contracts.DirectionApply)
+	env := buildExecutionEnv(conn, plan, "job-batch-leader-revoked", "att-batch-1")
+
+	res, err := batchExec.ExecuteBatchUp(ctx, env)
+	if err != nil {
+		t.Fatalf("ExecuteBatchUp() error = %v", err)
+	}
+
+	if res.JobStatus != contracts.JobStatusPartial || res.AttemptStatus != contracts.AttemptStatusFailed {
+		t.Fatalf("res = %+v, want JobStatus=PARTIAL, AttemptStatus=FAILED", res)
+	}
+	if res.ErrorCode != "APPROVAL_INVALIDATED" {
+		t.Fatalf("res.ErrorCode = %q, want APPROVAL_INVALIDATED", res.ErrorCode)
+	}
+	if res.CommittedBatches != 1 || res.CommittedRows != 2 {
+		t.Fatalf("unexpected batch counters: %+v", res)
+	}
+
+	// Platform gate must be set to PARTIAL
+	gate, exists, _ := gates.GetGate(ctx, env.Claimed.Job.DatabaseID)
+	if !exists || gate.Reason != contracts.GateReasonPartial {
+		t.Fatalf("expected gate PARTIAL, got %+v", gate)
+	}
+}
+
+func TestExecuteBatchDownHaltsAtBatchBoundaryOnPolicyChange(t *testing.T) {
+	engine := newFakeBatchEngineDB(map[int64]string{
+		10: "PENDING",
+		20: "PENDING",
+		30: "PENDING",
+		40: "PENDING",
+		50: "PENDING",
+	})
+	engine.head = contracts.ActiveHeadState{
+		MigrationID: "mig-prev-0",
+		ExecutionID: "exec-prev-0",
+		Version:     0,
+	}
+	// Fail on batch 3 so batches 1 (10,20) and 2 (30,40) commit first
+	engine.failOnBatchNo = 3
+	engine.failBatchErr = errors.New("simulated batch 3 failure")
+
+	sqlDB := sql.OpenDB(fakeBatchEngineConnector{db: engine})
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	ctx := context.Background()
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	gates := newMemoryGateStore()
+	batchExec := NewBatchExecutor(gates, nil)
+
+	applyPlan := sampleBatchPlan(contracts.DirectionApply)
+	applyPlan.ExpectedActiveHead = "exec-prev-0"
+	applyPlan.PlanChecksum = applyPlan.ComputeChecksum()
+
+	envApply := buildExecutionEnv(conn, applyPlan, "job-batch-up", "att-batch-up")
+	resApply, err := batchExec.Execute(ctx, envApply)
+	if err != nil {
+		t.Fatalf("Execute(APPLY) error = %v", err)
+	}
+	if resApply.JobStatus != contracts.JobStatusPartial {
+		t.Fatalf("Execute(APPLY) status = %s, want PARTIAL", resApply.JobStatus)
+	}
+
+	// Boundary revalidator fails after batch 2 is reverted (when about to revert batch 1)
+	boundaryCalls := 0
+	boundaryReval := contracts.BatchBoundaryRevalidatorFunc(func(ctx context.Context, plan contracts.ExecutionPlan) error {
+		boundaryCalls++
+		return contracts.ErrStalePolicyVersion
+	})
+
+	batchExecComp := NewBatchExecutor(gates, nil).WithBoundaryRevalidator(boundaryReval)
+
+	compPlan := sampleBatchPlan(contracts.DirectionCompensate)
+	compPlan.ExpectedActiveHead = "exec-prev-0"
+	compPlan.OriginExecutionID = "exec-batch-1"
+	compPlan.PlanChecksum = compPlan.ComputeChecksum()
+
+	envComp := buildExecutionEnv(conn, compPlan, "job-batch-comp", "att-batch-comp")
+	resComp, err := batchExecComp.Execute(ctx, envComp)
+	if err != nil {
+		t.Fatalf("Execute(COMPENSATE) error = %v", err)
+	}
+
+	// Must halt as PARTIALLY_REVERTED with STALE_POLICY_VERSION
+	if resComp.JobStatus != contracts.JobStatusPartiallyReverted || resComp.AttemptStatus != contracts.AttemptStatusFailed {
+		t.Fatalf("res = %+v, want JobStatus=PARTIALLY_REVERTED, AttemptStatus=FAILED", resComp)
+	}
+	if resComp.ErrorCode != "STALE_POLICY_VERSION" {
+		t.Fatalf("res.ErrorCode = %q, want STALE_POLICY_VERSION", resComp.ErrorCode)
+	}
+	if boundaryCalls != 1 {
+		t.Fatalf("boundaryCalls = %d, want 1", boundaryCalls)
+	}
+
+	// Gate must be set to PARTIALLY_REVERTED
+	gate, exists, _ := gates.GetGate(ctx, envComp.Claimed.Job.DatabaseID)
+	if !exists || gate.Reason != contracts.GateReasonPartiallyReverted {
+		t.Fatalf("expected platform gate PARTIALLY_REVERTED, got %+v", gate)
+	}
+	if engine.head.UnresolvedReason != contracts.GateReasonPartiallyReverted {
+		t.Fatalf("expected target gate PARTIALLY_REVERTED, got %v", engine.head.UnresolvedReason)
+	}
+}
