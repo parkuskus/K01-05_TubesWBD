@@ -332,6 +332,89 @@ func (w *Worker) ProcessOnce(ctx context.Context, slotWorkerID string) (processe
 		_ = targetLock.Release(attemptBaseCtx)
 	}()
 
+	if reconciler, ok := w.cfg.Executor.(PreRevalidateReconciler); ok && reconciler != nil {
+		reconciled, recErr := reconciler.ReconcileBeforeRevalidate(attemptCtx, targetLock, claimed.Job)
+		if recErr != nil {
+			if IsTransientPreCommitError(recErr) {
+				_, _, retryErr := w.scheduleRetry(attemptBaseCtx, jobs.ScheduleRetryInput{
+					JobID:         claimed.Job.ID,
+					AttemptID:     claimed.Attempt.ID,
+					LeaseToken:    claimed.Job.LeaseToken,
+					AttemptStatus: contracts.AttemptStatusFailed,
+					ErrorCode:     "RECONCILE_TRANSIENT_ERROR",
+					ErrorMessage:  recErr.Error(),
+				})
+				return true, retryErr
+			}
+			_, _, completeErr := w.completeAttempt(attemptBaseCtx, jobs.CompleteAttemptInput{
+				JobID:         claimed.Job.ID,
+				AttemptID:     claimed.Attempt.ID,
+				LeaseToken:    claimed.Job.LeaseToken,
+				JobStatus:     contracts.JobStatusFailed,
+				AttemptStatus: contracts.AttemptStatusRolledBack,
+				ErrorCode:     "RECONCILE_FAILED",
+				ErrorMessage:  recErr.Error(),
+			})
+			return true, completeErr
+		}
+		if reconciled.ProofFound {
+			_, _, completeErr := w.completeAttempt(attemptBaseCtx, jobs.CompleteAttemptInput{
+				JobID:               claimed.Job.ID,
+				AttemptID:           claimed.Attempt.ID,
+				LeaseToken:          claimed.Job.LeaseToken,
+				JobStatus:           contracts.JobStatusSuccess,
+				AttemptStatus:       contracts.AttemptStatusCommitted,
+				ExecutedSQL:         reconciled.Proof.ExecutedSQL,
+				CommittedBatches:    reconciled.CommittedBatches,
+				CommittedRows:       reconciled.CommittedRows,
+				TotalScopeRows:      reconciled.TotalScopeRows,
+				LastCommittedCursor: reconciled.LastCommittedCursor,
+			})
+			return true, completeErr
+		}
+		if reconciled.ReconciledStatus != "" {
+			_, _, completeErr := w.completeAttempt(attemptBaseCtx, jobs.CompleteAttemptInput{
+				JobID:               claimed.Job.ID,
+				AttemptID:           claimed.Attempt.ID,
+				LeaseToken:          claimed.Job.LeaseToken,
+				JobStatus:           reconciled.ReconciledStatus,
+				AttemptStatus:       reconciled.ReconciledAttempt,
+				ErrorCode:           reconciled.ReconciledErrorCode,
+				ErrorMessage:        reconciled.ReconciledErrorMsg,
+				CommittedBatches:    reconciled.CommittedBatches,
+				CommittedRows:       reconciled.CommittedRows,
+				TotalScopeRows:      reconciled.TotalScopeRows,
+				LastCommittedCursor: reconciled.LastCommittedCursor,
+			})
+			return true, completeErr
+		}
+	}
+
+	if claimed.Job.MaxRetries >= 0 && claimed.Job.RetryCount > claimed.Job.MaxRetries {
+		errCode := claimed.Job.LastErrorCode
+		if errCode == "" || errCode == "COMMIT_OUTCOME_UNKNOWN" {
+			errCode = "LEASE_EXPIRED"
+		}
+		errMsg := claimed.Job.LastErrorMessage
+		if errMsg == "" {
+			errMsg = "previous attempt did not commit and retry budget is exhausted"
+		}
+		_, _, completeErr := w.completeAttempt(attemptBaseCtx, jobs.CompleteAttemptInput{
+			JobID:               claimed.Job.ID,
+			AttemptID:           claimed.Attempt.ID,
+			LeaseToken:          claimed.Job.LeaseToken,
+			JobStatus:           contracts.JobStatusFailed,
+			AttemptStatus:       contracts.AttemptStatusRolledBack,
+			ErrorCode:           errCode,
+			ErrorMessage:        errMsg,
+			CommittedBatches:    claimed.Job.CommittedBatches,
+			CommittedRows:       claimed.Job.CommittedRows,
+			TotalScopeRows:      claimed.Job.TotalScopeRows,
+			LastCommittedCursor: claimed.Job.LastCommittedCursor,
+		})
+		return true, completeErr
+	}
+
 	var currentHead contracts.ActiveHeadState
 	if w.cfg.HeadReader != nil {
 		currentHead, err = w.cfg.HeadReader.ReadActiveHeadOnConn(attemptCtx, targetLock.Conn())
@@ -558,6 +641,15 @@ func (d *DispatchExecutor) Execute(ctx context.Context, env ExecutionEnv) (Execu
 	default:
 		return d.ordinary.Execute(ctx, env)
 	}
+}
+
+// ReconcileBeforeRevalidate implements PreRevalidateReconciler.
+func (d *DispatchExecutor) ReconcileBeforeRevalidate(
+	ctx context.Context,
+	lock *TargetSessionLock,
+	job jobs.Job,
+) (ReconcileResult, error) {
+	return ReconcileUnknownExecution(ctx, lock, nil, job)
 }
 
 // PlatformRevalidator implements contracts.OperationRevalidator by verifying

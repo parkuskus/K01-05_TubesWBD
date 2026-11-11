@@ -42,12 +42,15 @@ func (q *memoryJobQueue) ClaimNextDue(_ context.Context, workerID string, leaseD
 
 	for i := range q.jobs {
 		j := &q.jobs[i]
-		if j.Status != contracts.JobStatusPending && j.Status != contracts.JobStatusRetryWait {
+		if j.Status != contracts.JobStatusPending &&
+			j.Status != contracts.JobStatusRetryWait &&
+			j.Status != contracts.JobStatusUnknown {
 			continue
 		}
 		if activeDB[j.DatabaseID] {
 			continue
 		}
+		wasUnknown := j.Status == contracts.JobStatusUnknown
 		now := time.Now().UTC()
 		exp := now.Add(leaseDuration)
 		j.Status = contracts.JobStatusRunning
@@ -58,6 +61,9 @@ func (q *memoryJobQueue) ClaimNextDue(_ context.Context, workerID string, leaseD
 
 		q.nextAttemptNo[j.ID]++
 		attNo := q.nextAttemptNo[j.ID]
+		if wasUnknown && j.RetryCount < attNo-1 {
+			j.RetryCount = attNo - 1
+		}
 		att := jobs.JobAttempt{
 			ID:          contracts.AttemptID("att-" + string(j.ID)),
 			JobID:       j.ID,
@@ -504,6 +510,106 @@ func TestPlatformRevalidatorVerifiesAuthorizerGateAndHead(t *testing.T) {
 	resumePlan.PlanChecksum = resumePlan.ComputeChecksum()
 	if err := reval.Revalidate(ctx, resumePlan, contracts.ActiveHeadState{ExecutionID: "exec-head-1"}); err != nil {
 		t.Fatalf("Revalidate(matching RESUME on PARTIAL gate) error = %v, want nil", err)
+	}
+}
+
+type stubReconcilingExecutor struct {
+	reconcileFn func(ctx context.Context, lock *TargetSessionLock, job jobs.Job) (ReconcileResult, error)
+	executeFn   func(ctx context.Context, env ExecutionEnv) (ExecutionResult, error)
+}
+
+func (s *stubReconcilingExecutor) ReconcileBeforeRevalidate(
+	ctx context.Context,
+	lock *TargetSessionLock,
+	job jobs.Job,
+) (ReconcileResult, error) {
+	if s.reconcileFn != nil {
+		return s.reconcileFn(ctx, lock, job)
+	}
+	return ReconcileResult{}, nil
+}
+
+func (s *stubReconcilingExecutor) Execute(ctx context.Context, env ExecutionEnv) (ExecutionResult, error) {
+	if s.executeFn != nil {
+		return s.executeFn(ctx, env)
+	}
+	return ExecutionResult{}, nil
+}
+
+func TestWorkerReconcilesCommittedProofBeforePreflightWithoutHeadMismatchOrGateFailure(t *testing.T) {
+	// Simulate a job whose previous attempt already committed on the target DB (so the target DB's
+	// active head is ALREADY job.ExecutionID and/or an UNKNOWN gate was left behind), and the job
+	// is now reclaimed from UNKNOWN (or expired RUNNING).
+	job := makeTestJob("job-reconcile-commit", "db-rec", "exec-prev-head")
+	job.Status = contracts.JobStatusUnknown
+	job.LastErrorCode = "COMMIT_OUTCOME_UNKNOWN"
+
+	queue := newMemoryJobQueue(job)
+	lockServer := &fakeLockServer{}
+	provider := &fakeConnProvider{
+		server:    lockServer,
+		revisions: map[contracts.DatabaseID]int64{"db-rec": 1},
+		dbNames:   map[contracts.DatabaseID]string{"db-rec": "phys_rec"},
+	}
+
+	var executedSQLCalls atomic.Int32
+	var revalidateCalls atomic.Int32
+
+	worker, err := NewWorker(WorkerConfig{
+		WorkerID:     "w-rec",
+		Concurrency:  1,
+		Queue:        queue,
+		ConnProvider: provider,
+		HeadReader: staticHeadReader{
+			heads: map[string]contracts.ActiveHeadState{
+				// Active head already advanced to job.ExecutionID on the previous attempt!
+				// Without pre-preflight reconciliation, revalidateUnderLock would fail with HEAD_MISMATCH!
+				"phys_rec": {
+					ExecutionID:           job.ExecutionID,
+					UnresolvedExecutionID: job.ExecutionID,
+					UnresolvedReason:      contracts.GateReasonUnknown,
+				},
+			},
+		},
+		Revalidator: funcRevalidator(func(_ context.Context, _ contracts.ExecutionPlan, _ contracts.ActiveHeadState) error {
+			revalidateCalls.Add(1)
+			return contracts.ErrExecutionGateBlocked
+		}),
+		Executor: &stubReconcilingExecutor{
+			reconcileFn: func(_ context.Context, _ *TargetSessionLock, j jobs.Job) (ReconcileResult, error) {
+				return ReconcileResult{
+					ProofFound: true,
+					Proof: ExecutionCommitProof{
+						ExecutionID: j.ExecutionID,
+						Phase:       CommitPhaseFinalize,
+						ExecutedSQL: j.Plan.UpSQL,
+					},
+				}, nil
+			},
+			executeFn: func(_ context.Context, _ ExecutionEnv) (ExecutionResult, error) {
+				executedSQLCalls.Add(1)
+				return ExecutionResult{}, errors.New("should not execute SQL when commit proof exists")
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	processed, err := worker.ProcessOnce(context.Background(), "w-rec")
+	if err != nil || !processed {
+		t.Fatalf("ProcessOnce: processed=%v err=%v", processed, err)
+	}
+	if revalidateCalls.Load() != 0 {
+		t.Fatalf("revalidateCalls = %d, want 0 when pre-preflight reconciliation finds commit proof", revalidateCalls.Load())
+	}
+	if executedSQLCalls.Load() != 0 {
+		t.Fatalf("executedSQLCalls = %d, want 0 when pre-preflight reconciliation finds commit proof", executedSQLCalls.Load())
+	}
+
+	done := queue.getJob("job-reconcile-commit")
+	if done.Status != contracts.JobStatusSuccess {
+		t.Fatalf("job status = %s (err=%s: %s), want SUCCESS", done.Status, done.LastErrorCode, done.LastErrorMessage)
 	}
 }
 

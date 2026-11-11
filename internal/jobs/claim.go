@@ -132,6 +132,7 @@ func (s *PostgresJobStore) ClaimNextDue(
 	}
 
 	wasExpiredRunning := candidate.Status == contracts.JobStatusRunning
+	wasUnknown := candidate.Status == contracts.JobStatusUnknown
 	if wasExpiredRunning {
 		if _, err := tx.ExecContext(
 			ctx,
@@ -148,11 +149,6 @@ func (s *PostgresJobStore) ClaimNextDue(
 		); err != nil {
 			return ClaimedJob{}, fmt.Errorf("close expired attempt for job %s: %w", candidate.ID, err)
 		}
-	}
-
-	nextRetryCount := candidate.RetryCount
-	if wasExpiredRunning {
-		nextRetryCount++
 	}
 
 	leaseToken, err := s.newID("lease")
@@ -173,6 +169,11 @@ func (s *PostgresJobStore) ClaimNextDue(
 		return ClaimedJob{}, fmt.Errorf("query max attempt_no for job %s: %w", candidate.ID, err)
 	}
 	nextAttemptNo := maxAttemptNo + 1
+
+	nextRetryCount := candidate.RetryCount
+	if (wasExpiredRunning || wasUnknown) && nextRetryCount < maxAttemptNo {
+		nextRetryCount = maxAttemptNo
+	}
 
 	leaseExpiresAt := now.Add(leaseDuration)
 	updateJobQuery := `
@@ -513,7 +514,53 @@ func (s *PostgresJobStore) ScheduleRetry(
 		completedAt any
 	)
 
-	if current.RetryCount < current.MaxRetries {
+	unresolvedUnknown := attemptStatus == contracts.AttemptStatusUnknown
+	if !unresolvedUnknown && current.LastErrorCode == "COMMIT_OUTCOME_UNKNOWN" {
+		hasGates, err := executionGatesTableExists(ctx, tx)
+		if err != nil {
+			return Job{}, JobAttempt{}, err
+		}
+		if hasGates {
+			if err := tx.QueryRowContext(
+				ctx,
+				`SELECT EXISTS (
+					SELECT 1
+					FROM database_execution_gates
+					WHERE database_id = $1
+					  AND reason = 'UNKNOWN'
+					  AND (job_id = $2 OR execution_id = $3)
+				)`,
+				string(current.DatabaseID),
+				string(current.ID),
+				string(current.ExecutionID),
+			).Scan(&unresolvedUnknown); err != nil {
+				return Job{}, JobAttempt{}, fmt.Errorf("check unknown gate for job %s: %w", trimmedJobID, err)
+			}
+		} else {
+			unresolvedUnknown = true
+		}
+	}
+
+	jobErrorCode := in.ErrorCode
+	if unresolvedUnknown {
+		nextRetries = current.RetryCount + 1
+		if current.MaxRetries >= 0 && nextRetries > current.MaxRetries {
+			nextRetries = current.MaxRetries
+		}
+		jitterRatio := DefaultRetryJitterRatio
+		if in.DisableRandomJitter {
+			jitterRatio = 0
+		}
+		backoffNo := nextRetries
+		if backoffNo < 1 {
+			backoffNo = 1
+		}
+		backoff := ComputeBackoff(backoffNo, in.BaseBackoff, in.MaxBackoff, jitterRatio)
+		availableAt = now.Add(backoff)
+		nextStatus = contracts.JobStatusUnknown
+		completedAt = nil
+		jobErrorCode = "COMMIT_OUTCOME_UNKNOWN"
+	} else if current.RetryCount < current.MaxRetries {
 		nextRetries = current.RetryCount + 1
 		jitterRatio := DefaultRetryJitterRatio
 		if in.DisableRandomJitter {
@@ -553,7 +600,7 @@ func (s *PostgresJobStore) ScheduleRetry(
 		string(nextStatus),
 		nextRetries,
 		availableAt,
-		in.ErrorCode,
+		jobErrorCode,
 		in.ErrorMessage,
 		now,
 		completedAt,
@@ -628,8 +675,9 @@ func selectCandidateJobForClaim(
 			FROM database_execution_gates g
 			WHERE g.database_id = j.database_id
 			  AND NOT (
-				j.direction IN ('RESUME', 'COMPENSATE')
-				AND g.reason IN ('PARTIAL', 'PARTIALLY_REVERTED')
+				(j.direction IN ('RESUME', 'COMPENSATE') AND g.reason IN ('PARTIAL', 'PARTIALLY_REVERTED'))
+				OR (g.reason = 'UNKNOWN' AND (g.job_id = j.id OR g.execution_id = j.execution_id))
+				OR (j.status = 'RUNNING' AND (g.job_id = j.id OR g.execution_id = j.execution_id))
 			  )
 		  )`
 	}
@@ -638,12 +686,12 @@ func selectCandidateJobForClaim(
 		SELECT ` + jobColumns + `
 		FROM jobs j
 		WHERE (
-			(j.status IN ('PENDING', 'RETRY_WAIT') AND j.available_at <= $1)
+			(j.status IN ('PENDING', 'RETRY_WAIT', 'UNKNOWN') AND j.available_at <= $1)
 			OR (
 				j.status = 'RUNNING'
 				AND j.lease_expires_at IS NOT NULL
 				AND j.lease_expires_at < $1
-				AND j.retry_count < j.max_retries
+				AND j.retry_count <= j.max_retries
 			)
 		)
 		  AND NOT EXISTS (
