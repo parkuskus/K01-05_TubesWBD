@@ -231,7 +231,7 @@ func (s *Service) ValidateOperation(ctx context.Context, actor contracts.UserID,
 	if err := s.db.QueryRowContext(ctx, `SELECT revision FROM database_connections WHERE id=$1`, id).Scan(&connectionRevision); err != nil {
 		return ValidationReport{}, storeError(err)
 	}
-	if connectionRevision != d.ConnectionRevision {
+	if d.State != "LOCKED" && connectionRevision != d.ConnectionRevision {
 		report.Errors = append(report.Errors, ValidationIssue{Code: "STALE_CONNECTION_REVISION", Message: "Target connection changed after this definition was created; create a new draft."})
 	}
 	report.Valid = len(report.Errors) == 0

@@ -364,7 +364,7 @@ func TestAcquireExecutorConnPinsIsolatedConnectionAndTracksRevision(t *testing.T
 		t.Fatalf("execProbes[0].closed = %d, want 1 after conn.Close()", execProbes[0].closed.Load())
 	}
 
-	// Updating connection metadata increments revision; next AcquireExecutorConn sees revision 2.
+	// Updating metadata only keeps revision stable.
 	in.Name = "Updated Target"
 	if _, err := m.Update(ctx, "admin", c.ID, in); err != nil {
 		t.Fatal(err)
@@ -373,10 +373,24 @@ func TestAcquireExecutorConnPinsIsolatedConnectionAndTracksRevision(t *testing.T
 	if err != nil {
 		t.Fatalf("second AcquireExecutorConn() error = %v", err)
 	}
-	if rev2 != 2 {
-		t.Fatalf("rev2 = %d, want 2", rev2)
+	if rev2 != 1 {
+		t.Fatalf("rev2 after rename = %d, want 1", rev2)
 	}
 	_ = conn2.Close()
+
+	// Physical target change increments revision.
+	in.Host = "new-executor-host"
+	if _, err := m.Update(ctx, "admin", c.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	conn3, rev3, err := m.AcquireExecutorConn(ctx, c.ID)
+	if err != nil {
+		t.Fatalf("third AcquireExecutorConn() error = %v", err)
+	}
+	if rev3 != 2 {
+		t.Fatalf("rev3 after host change = %d, want 2", rev3)
+	}
+	_ = conn3.Close()
 
 	// Ping failure sanitizes error and closes physical connection without leaking.
 	failProbe := &poolProbe{pingErr: errors.New("password=topsecret")}
