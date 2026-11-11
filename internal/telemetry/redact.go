@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"net/url"
 	"strings"
 	"unicode"
 )
@@ -121,4 +122,106 @@ func RedactSQL(query string) string {
 		clean = clean[:4096] + " [TRUNCATED]"
 	}
 	return clean
+}
+
+// RedactPostgresURL masks password credentials in PostgreSQL URIs and libpq
+// key-value DSN strings so connection strings can be logged safely.
+func RedactPostgresURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") {
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			if schemeEnd := strings.Index(trimmed, "://"); schemeEnd >= 0 {
+				if at := strings.Index(trimmed[schemeEnd+3:], "@"); at >= 0 {
+					return trimmed[:schemeEnd+3] + "REDACTED@" + trimmed[schemeEnd+3+at+1:]
+				}
+			}
+			return redacted
+		}
+		if u.User != nil {
+			username := u.User.Username()
+			if _, hasPassword := u.User.Password(); hasPassword {
+				if username == "" {
+					u.User = url.User("REDACTED")
+				} else {
+					u.User = url.UserPassword(username, "REDACTED")
+				}
+			}
+		}
+		if u.RawQuery != "" {
+			q := u.Query()
+			changed := false
+			for key := range q {
+				lowerKey := strings.ToLower(key)
+				if strings.Contains(lowerKey, "password") ||
+					strings.Contains(lowerKey, "secret") ||
+					strings.Contains(lowerKey, "token") ||
+					strings.Contains(lowerKey, "credential") {
+					q.Set(key, "REDACTED")
+					changed = true
+				}
+			}
+			if changed {
+				u.RawQuery = q.Encode()
+			}
+		}
+		return u.String()
+	}
+	return redactLibpqKeywords(trimmed)
+}
+
+func redactLibpqKeywords(dsn string) string {
+	var out strings.Builder
+	i := 0
+	n := len(dsn)
+	for i < n {
+		for i < n && unicode.IsSpace(rune(dsn[i])) {
+			out.WriteByte(dsn[i])
+			i++
+		}
+		if i >= n {
+			break
+		}
+		keyStart := i
+		for i < n && dsn[i] != '=' && !unicode.IsSpace(rune(dsn[i])) {
+			i++
+		}
+		key := dsn[keyStart:i]
+		out.WriteString(key)
+		if i >= n || dsn[i] != '=' {
+			continue
+		}
+		out.WriteByte('=')
+		i++
+
+		valStart := i
+		if i < n && dsn[i] == '\'' {
+			i++
+			for i < n {
+				if dsn[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if dsn[i] == '\'' {
+					i++
+					break
+				}
+				i++
+			}
+		} else {
+			for i < n && !unicode.IsSpace(rune(dsn[i])) {
+				i++
+			}
+		}
+		lowerKey := strings.ToLower(strings.TrimSpace(key))
+		if strings.Contains(lowerKey, "password") || strings.Contains(lowerKey, "secret") || strings.Contains(lowerKey, "token") {
+			out.WriteString("REDACTED")
+		} else {
+			out.WriteString(dsn[valStart:i])
+		}
+	}
+	return out.String()
 }

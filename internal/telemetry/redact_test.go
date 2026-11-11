@@ -30,3 +30,58 @@ func TestRedactSQL(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactPostgresURL(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+		leak string
+	}{
+		{
+			name: "uri with password",
+			raw:  "postgres://platform_app:super_secret_pw@localhost:5432/target_test_a?sslmode=disable",
+			want: "postgres://platform_app:REDACTED@localhost:5432/target_test_a?sslmode=disable",
+			leak: "super_secret_pw",
+		},
+		{
+			name: "uri with query password",
+			raw:  "postgresql://app@localhost:5432/target_test_a?password=topsecret&sslmode=disable",
+			want: "postgresql://app@localhost:5432/target_test_a?password=REDACTED&sslmode=disable",
+			leak: "topsecret",
+		},
+		{
+			name: "uri without password",
+			raw:  "postgres://platform_app@localhost:5432/target_test_a?sslmode=disable",
+			want: "postgres://platform_app@localhost:5432/target_test_a?sslmode=disable",
+		},
+		{
+			name: "libpq keyword value",
+			raw:  "host=localhost port=5432 user=app password='my secret pw' dbname=target_test_a",
+			want: "host=localhost port=5432 user=app password=REDACTED dbname=target_test_a",
+			leak: "my secret pw",
+		},
+		{
+			name: "malformed uri still redacts credentials",
+			raw:  "postgres://user:bad%zzpw@localhost:5432/target_test_a",
+			leak: "bad%zzpw",
+		},
+		{
+			name: "empty",
+			raw:  "   ",
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactPostgresURL(tc.raw)
+			if tc.leak != "" && strings.Contains(got, tc.leak) {
+				t.Fatalf("RedactPostgresURL(%q) leaked secret %q in %q", tc.raw, tc.leak, got)
+			}
+			if tc.want != "" && got != tc.want {
+				t.Fatalf("RedactPostgresURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}

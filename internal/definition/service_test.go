@@ -70,6 +70,18 @@ func TestDefinitionValidationReport(t *testing.T) {
 			},
 		},
 		{
+			name: "full-row batch update at 10k validator cap passes",
+			in: definition.Input{
+				Title:   "PERF-01 Full-Row Batch",
+				UpSQL:   "UPDATE public.bench_orders SET status = 'RECONCILED_V2', amount_cents = amount_cents + 100, loyalty_tier = 'GOLD', updated_flag = TRUE;",
+				DownSQL: "UPDATE public.bench_orders SET status = 'SETTLED', amount_cents = amount_cents - 100, loyalty_tier = 'STANDARD', updated_flag = FALSE;",
+				Mode:    "BATCH",
+				BatchPlan: []byte(
+					`{"table_schema":"public","table_name":"bench_orders","primary_key_column":"id","scope_where":"","batch_size":10000}`,
+				),
+			},
+		},
+		{
 			name: "transaction control is rejected",
 			in:   definition.Input{Title: "Unsafe", UpSQL: "BEGIN; SELECT 1", DownSQL: "SELECT 2", Mode: "NORMAL"},
 			code: "UNSAFE_SQL",
