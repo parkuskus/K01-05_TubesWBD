@@ -10,21 +10,17 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 
+	"github.com/jackc/pgx/v5"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"if3110.local/db-platform/internal/telemetry"
 )
 
 const (
-	defaultBenchmarkRows = int64(1_000_000)
-	maxCalibrateRows     = int64(10_000_000)
-
-	benchmarkSingleUpdateSQL = `
-		UPDATE public.bench_orders
-		SET amount_cents = amount_cents + 100,
-		    loyalty_tier = 'GOLD',
-		    updated_flag = TRUE
-		WHERE status = 'SETTLED'
-	`
+	defaultBenchmarkRows   = int64(1_000_000)
+	maxCalibrateRows       = int64(10_000_000)
+	defaultBenchmarkSchema = "perf_benchmark"
 )
 
 func main() {
@@ -33,30 +29,46 @@ func main() {
 	}))
 	slog.SetDefault(logger)
 
-	dsnFlag := flag.String("dsn", "", "PostgreSQL target database DSN (defaults to TARGET_TEST_DATABASE_URL or PLATFORM_DATABASE_URL)")
+	dsnFlag := flag.String("dsn", "", "Disposable PostgreSQL target database DSN (defaults to BENCHMARK_TARGET_DATABASE_URL, BENCHMARK_DATABASE_URL, TARGET_TEST_DATABASE_URL, or TARGET_DATABASE_URL)")
+	schemaFlag := flag.String("schema", defaultBenchmarkSchema, "Isolated benchmark schema name (must not be public or if3110_platform)")
 	rowsFlag := flag.Int64("rows", defaultBenchmarkRows, "Number of deterministic rows to generate with generate_series(1, N)")
 	modeFlag := flag.String("mode", "seed", "Operation mode: seed | reset | calibrate")
-	minDurationFlag := flag.Duration("min-duration", 1100*time.Millisecond, "Minimum single UPDATE + COMMIT duration when mode=calibrate")
+	minDurationFlag := flag.Duration("min-duration", 1100*time.Millisecond, "Minimum single full-row UPDATE + COMMIT duration when mode=calibrate")
 	flag.Parse()
 
-	if err := run(logger, *dsnFlag, *rowsFlag, *modeFlag, *minDurationFlag); err != nil {
+	if err := run(logger, *dsnFlag, *schemaFlag, *rowsFlag, *modeFlag, *minDurationFlag); err != nil {
 		logger.Error("seedbench failed", slog.String("error", err.Error()))
 		os.Exit(1)
 	}
 }
 
-func run(logger *slog.Logger, dsn string, rows int64, mode string, minDuration time.Duration) error {
+func run(logger *slog.Logger, dsn, schema string, rows int64, mode string, minDuration time.Duration) error {
 	dsn = resolveDSN(dsn)
 	if dsn == "" {
-		return errors.New("database DSN is required (-dsn or TARGET_TEST_DATABASE_URL)")
+		return errors.New("disposable target DSN is required (-dsn, BENCHMARK_TARGET_DATABASE_URL, BENCHMARK_DATABASE_URL, TARGET_TEST_DATABASE_URL, or TARGET_DATABASE_URL)")
+	}
+	if err := validateTargetDSN(dsn); err != nil {
+		return err
+	}
+	normalizedSchema, err := validateBenchmarkSchema(schema)
+	if err != nil {
+		return err
 	}
 	if rows <= 0 {
 		rows = defaultBenchmarkRows
 	}
 
+	logger.Info(
+		"seedbench connecting to disposable benchmark target",
+		slog.String("target", telemetry.RedactPostgresURL(dsn)),
+		slog.String("schema", normalizedSchema),
+		slog.String("mode", strings.ToLower(strings.TrimSpace(mode))),
+		slog.Int64("rows", rows),
+	)
+
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
-		return fmt.Errorf("open database: %w", err)
+		return fmt.Errorf("open benchmark target database (%s): %w", telemetry.RedactPostgresURL(dsn), err)
 	}
 	defer func() {
 		_ = db.Close()
@@ -66,17 +78,21 @@ func run(logger *slog.Logger, dsn string, rows int64, mode string, minDuration t
 	defer cancel()
 
 	if err := db.PingContext(ctx); err != nil {
-		return fmt.Errorf("ping database: %w", err)
+		return fmt.Errorf("ping benchmark target database (%s): %w", telemetry.RedactPostgresURL(dsn), err)
+	}
+	if err := verifyDisposableTarget(ctx, db); err != nil {
+		return err
 	}
 
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "seed":
 		start := time.Now()
-		if err := seedBenchmarkTable(ctx, db, rows); err != nil {
+		if err := seedBenchmarkTable(ctx, db, normalizedSchema, rows); err != nil {
 			return err
 		}
 		logger.Info(
 			"benchmark dataset seeded",
+			slog.String("schema", normalizedSchema),
 			slog.Int64("rows", rows),
 			slog.Duration("duration", time.Since(start)),
 		)
@@ -84,23 +100,25 @@ func run(logger *slog.Logger, dsn string, rows int64, mode string, minDuration t
 
 	case "reset":
 		start := time.Now()
-		if err := resetBenchmarkTable(ctx, db, rows); err != nil {
+		if err := resetBenchmarkTable(ctx, db, normalizedSchema, rows); err != nil {
 			return err
 		}
 		logger.Info(
 			"benchmark dataset reset to identical baseline",
+			slog.String("schema", normalizedSchema),
 			slog.Int64("rows", rows),
 			slog.Duration("duration", time.Since(start)),
 		)
 		return nil
 
 	case "calibrate":
-		calibratedRows, elapsed, err := calibrateBenchmarkRows(ctx, logger, db, rows, minDuration)
+		calibratedRows, elapsed, err := calibrateBenchmarkRows(ctx, logger, db, normalizedSchema, rows, minDuration)
 		if err != nil {
 			return err
 		}
 		logger.Info(
 			"benchmark dataset calibrated and restored to clean initial state",
+			slog.String("schema", normalizedSchema),
 			slog.Int64("calibrated_rows", calibratedRows),
 			slog.Duration("single_update_duration", elapsed),
 		)
@@ -112,41 +130,117 @@ func run(logger *slog.Logger, dsn string, rows int64, mode string, minDuration t
 }
 
 func resolveDSN(explicit string) string {
+	return resolveDSNWithLookup(explicit, os.LookupEnv)
+}
+
+func resolveDSNWithLookup(explicit string, lookup func(string) (string, bool)) string {
 	if s := strings.TrimSpace(explicit); s != "" {
 		return s
 	}
 	for _, envKey := range []string{
+		"BENCHMARK_TARGET_DATABASE_URL",
+		"BENCHMARK_DATABASE_URL",
 		"TARGET_TEST_DATABASE_URL",
-		"TEST_TARGET_DATABASE_URL",
-		"PLATFORM_TEST_DATABASE_URL",
-		"PLATFORM_DATABASE_URL",
+		"TARGET_DATABASE_URL",
 	} {
-		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
-			return v
+		if v, ok := lookup(envKey); ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
 		}
 	}
 	return ""
 }
 
-func seedBenchmarkTable(ctx context.Context, db *sql.DB, totalRows int64) error {
-	const dropAndCreateSQL = `
-		DROP TABLE IF EXISTS public.bench_orders;
+func validateTargetDSN(dsn string) error {
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return fmt.Errorf("invalid target DSN (%s): parse error", telemetry.RedactPostgresURL(dsn))
+	}
+	dbName := strings.ToLower(strings.TrimSpace(cfg.Database))
+	switch dbName {
+	case "", "platform", "platform_test", "postgres", "template0", "template1":
+		return fmt.Errorf("refusing to run seedbench against protected/platform database %q", dbName)
+	}
+	return nil
+}
 
-		CREATE TABLE public.bench_orders (
+func validateBenchmarkSchema(schema string) (string, error) {
+	trimmed := strings.TrimSpace(schema)
+	if trimmed == "" || len(trimmed) > 63 {
+		return "", errors.New("benchmark schema name must be between 1 and 63 characters")
+	}
+	lower := strings.ToLower(trimmed)
+	switch lower {
+	case "public", "if3110_platform", "pg_catalog", "information_schema":
+		return "", fmt.Errorf("refusing benchmark schema %q: must use an isolated benchmark schema", trimmed)
+	}
+	if strings.HasPrefix(lower, "pg_") {
+		return "", fmt.Errorf("refusing reserved schema %q", trimmed)
+	}
+	for i, r := range trimmed {
+		if i == 0 && !unicode.IsLetter(r) && r != '_' {
+			return "", fmt.Errorf("invalid schema identifier %q", trimmed)
+		}
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
+			return "", fmt.Errorf("invalid schema identifier %q", trimmed)
+		}
+	}
+	return trimmed, nil
+}
+
+func verifyDisposableTarget(ctx context.Context, db *sql.DB) error {
+	var hasPlatformMigrations, hasMigrationDefs, hasConnections sql.NullString
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT
+			to_regclass('platform_schema_migrations')::text,
+			to_regclass('migration_definitions')::text,
+			to_regclass('database_connections')::text`,
+	).Scan(&hasPlatformMigrations, &hasMigrationDefs, &hasConnections)
+	if err != nil {
+		return fmt.Errorf("inspect target database safety: %w", err)
+	}
+	if hasPlatformMigrations.Valid || hasMigrationDefs.Valid || hasConnections.Valid {
+		return errors.New("refusing to run seedbench against a database containing platform metadata tables")
+	}
+	return nil
+}
+
+func benchmarkTableIdent(schema string) string {
+	return pgx.Identifier{schema, "bench_orders"}.Sanitize()
+}
+
+func benchmarkFullUpdateSQL(schema string) string {
+	return fmt.Sprintf(
+		`UPDATE %s SET status = 'RECONCILED_V2', amount_cents = amount_cents + 100, loyalty_tier = 'GOLD', updated_flag = TRUE`,
+		benchmarkTableIdent(schema),
+	)
+}
+
+func seedBenchmarkTable(ctx context.Context, db *sql.DB, schema string, totalRows int64) error {
+	quotedSchema := pgx.Identifier{schema}.Sanitize()
+	table := benchmarkTableIdent(schema)
+
+	createSchemaAndTableSQL := fmt.Sprintf(`
+		CREATE SCHEMA IF NOT EXISTS %s;
+
+		DROP TABLE IF EXISTS %s;
+
+		CREATE TABLE %s (
 			id BIGINT PRIMARY KEY,
 			customer_code TEXT NOT NULL,
 			amount_cents BIGINT NOT NULL,
 			status TEXT NOT NULL,
 			loyalty_tier TEXT NOT NULL DEFAULT 'STANDARD',
 			updated_flag BOOLEAN NOT NULL DEFAULT FALSE
-		);
-	`
-	if _, err := db.ExecContext(ctx, dropAndCreateSQL); err != nil {
-		return fmt.Errorf("create bench_orders table: %w", err)
+		);`, quotedSchema, table, table)
+	if _, err := db.ExecContext(ctx, createSchemaAndTableSQL); err != nil {
+		return fmt.Errorf("create %s: %w", table, err)
 	}
 
-	const insertSeriesSQL = `
-		INSERT INTO public.bench_orders (
+	insertSeriesSQL := fmt.Sprintf(`
+		INSERT INTO %s (
 			id,
 			customer_code,
 			amount_cents,
@@ -156,47 +250,48 @@ func seedBenchmarkTable(ctx context.Context, db *sql.DB, totalRows int64) error 
 		)
 		SELECT
 			gs AS id,
-			'CUST-' || lpad(((gs % 100000) + 1)::text, 6, '0') AS customer_code,
-			((gs * 37) % 500000) + 1000 AS amount_cents,
+			'CUST-' || lpad(((gs %% 100000) + 1)::text, 6, '0') AS customer_code,
+			((gs * 37) %% 500000) + 1000 AS amount_cents,
 			CASE
-				WHEN gs % 10 = 0 THEN 'CANCELLED'
+				WHEN gs %% 10 = 0 THEN 'CANCELLED'
 				ELSE 'SETTLED'
 			END AS status,
 			'STANDARD' AS loyalty_tier,
 			FALSE AS updated_flag
 		FROM generate_series(1, $1::bigint) AS gs
-	`
+	`, table)
 	if _, err := db.ExecContext(ctx, insertSeriesSQL, totalRows); err != nil {
-		return fmt.Errorf("populate bench_orders via generate_series(1, %d): %w", totalRows, err)
+		return fmt.Errorf("populate %s via generate_series(1, %d): %w", table, totalRows, err)
 	}
 
-	const createIndexesSQL = `
+	createIndexesSQL := fmt.Sprintf(`
 		CREATE INDEX bench_orders_status_id_idx
-			ON public.bench_orders (status, id);
+			ON %s (status, id);
 
 		CREATE INDEX bench_orders_loyalty_tier_idx
-			ON public.bench_orders (loyalty_tier, customer_code);
-	`
+			ON %s (loyalty_tier, customer_code);
+	`, table, table)
 	if _, err := db.ExecContext(ctx, createIndexesSQL); err != nil {
-		return fmt.Errorf("create bench_orders indexes: %w", err)
+		return fmt.Errorf("create %s indexes: %w", table, err)
 	}
 
-	if _, err := db.ExecContext(ctx, `VACUUM ANALYZE public.bench_orders`); err != nil {
-		return fmt.Errorf("vacuum analyze bench_orders: %w", err)
+	if _, err := db.ExecContext(ctx, `VACUUM ANALYZE `+table); err != nil {
+		return fmt.Errorf("vacuum analyze %s: %w", table, err)
 	}
 	return nil
 }
 
-// resetBenchmarkTable rebuilds public.bench_orders with identical initial rows,
-// identical B-tree indexes, and zero dead-tuple bloat outside the benchmark timer.
-func resetBenchmarkTable(ctx context.Context, db *sql.DB, totalRows int64) error {
-	return seedBenchmarkTable(ctx, db, totalRows)
+// resetBenchmarkTable rebuilds the benchmark table inside the isolated benchmark
+// schema with identical initial rows, identical B-tree indexes, and zero dead-tuple bloat.
+func resetBenchmarkTable(ctx context.Context, db *sql.DB, schema string, totalRows int64) error {
+	return seedBenchmarkTable(ctx, db, schema, totalRows)
 }
 
 func calibrateBenchmarkRows(
 	ctx context.Context,
 	logger *slog.Logger,
 	db *sql.DB,
+	schema string,
 	initialRows int64,
 	minDuration time.Duration,
 ) (int64, time.Duration, error) {
@@ -208,8 +303,9 @@ func calibrateBenchmarkRows(
 		rows = defaultBenchmarkRows
 	}
 
+	updateSQL := benchmarkFullUpdateSQL(schema)
 	for {
-		if err := seedBenchmarkTable(ctx, db, rows); err != nil {
+		if err := seedBenchmarkTable(ctx, db, schema, rows); err != nil {
 			return 0, 0, err
 		}
 
@@ -219,10 +315,12 @@ func calibrateBenchmarkRows(
 		}
 
 		start := time.Now()
-		if _, err := tx.ExecContext(ctx, benchmarkSingleUpdateSQL); err != nil {
+		res, err := tx.ExecContext(ctx, updateSQL)
+		if err != nil {
 			_ = tx.Rollback()
-			return 0, 0, fmt.Errorf("calibration single update: %w", err)
+			return 0, 0, fmt.Errorf("calibration single full-row update: %w", err)
 		}
+		affected, _ := res.RowsAffected()
 		if err := tx.Commit(); err != nil {
 			return 0, 0, fmt.Errorf("commit calibration tx: %w", err)
 		}
@@ -230,13 +328,15 @@ func calibrateBenchmarkRows(
 
 		logger.Info(
 			"calibration probe finished",
+			slog.String("schema", schema),
 			slog.Int64("rows", rows),
+			slog.Int64("affected_rows", affected),
 			slog.Duration("elapsed", elapsed),
 			slog.Duration("target_min_duration", minDuration),
 		)
 
 		if elapsed >= minDuration || rows >= maxCalibrateRows {
-			if err := resetBenchmarkTable(ctx, db, rows); err != nil {
+			if err := resetBenchmarkTable(ctx, db, schema, rows); err != nil {
 				return 0, 0, err
 			}
 			return rows, elapsed, nil
