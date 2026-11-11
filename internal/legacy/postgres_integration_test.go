@@ -34,7 +34,13 @@ func TestPostgresLegacyImportIsDryRunByDefaultAndIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	if legacySchemaExists {
-		t.Skip("target test database already has if3110_platform; refusing to modify existing target history")
+		if dedicatedTestURL(targetDSN) {
+			if _, err := targetDB.ExecContext(ctx, `DROP SCHEMA IF EXISTS if3110_platform CASCADE`); err != nil {
+				t.Fatalf("cannot reset test-owned target metadata schema: %v", err)
+			}
+		} else {
+			t.Skip("target test database already has if3110_platform; refusing to modify existing target history")
+		}
 	}
 	targetSchemaCreated := false
 	t.Cleanup(func() {

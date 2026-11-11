@@ -86,6 +86,10 @@ jobs:
         run: |
           set -euo pipefail
           go test -p 1 -race -count=1 -v ./db/migrations/... ./internal/... | tee integration-test.log
+          if grep -E "^--- SKIP:" integration-test.log; then
+            echo "ERROR: PostgreSQL integration tests produced SKIP annotations! In CI with active database URLs, zero skips are allowed."
+            exit 1
+          fi
           if grep -Ei -- "set .*DATABASE_URL|DATABASE_URL.*not set" integration-test.log; then
             echo "ERROR: One or more PostgreSQL integration tests were skipped due to missing DATABASE_URL!"
             exit 1

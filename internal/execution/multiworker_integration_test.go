@@ -2,12 +2,14 @@ package execution
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"if3110.local/db-platform/internal/contracts"
+	"if3110.local/db-platform/internal/jobs"
 )
 
 // TestMultiWorkerSameDatabaseSerializesAndDifferentDatabasesRunInParallel (LOCK-01)
@@ -310,4 +312,152 @@ func TestMultiWorkerExpiredLeaseCannotDoubleExecuteWhileOldSessionHoldsLockAndAl
 	if sqlExecutions.Load() != 2 {
 		t.Fatalf("sqlExecutions after lock release = %d, want 2", sqlExecutions.Load())
 	}
+}
+
+// TestPostgresMultiWorkerAdvisoryLockContentionWithAliases tests two Worker instances
+// connected to real PostgreSQL via PostgresJobStore and real target connections.
+// Both connections use different connection IDs ("alias-1" and "alias-2") pointing
+// to the SAME underlying physical database. While Worker 1 holds the session advisory
+// lock during execution, Worker 2 contending on the same database fails pg_try_advisory_lock,
+// backs off into RETRY_WAIT with TARGET_LOCK_BUSY, and safely executes only after Worker 1 completes.
+func TestPostgresMultiWorkerAdvisoryLockContentionWithAliases(t *testing.T) {
+	platformDSN, targetDSN := getTestDatabaseDSNs(t)
+	platformDB, _ := openIsolatedPlatformTestDB(t, platformDSN, "mw_contention")
+	targetDB := openRealTargetTestDB(t, targetDSN)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if err := EnsureTargetSchemaV2OnExecer(ctx, targetDB); err != nil {
+		t.Fatalf("EnsureTargetSchemaV2OnExecer: %v", err)
+	}
+
+	jobStore := jobs.NewPostgresJobStore(platformDB).WithDefaultMaxRetries(3)
+	provider := newRealTargetConnProvider(targetDB)
+
+	tbl1 := fmt.Sprintf("mw_lock_tbl1_%d", time.Now().UnixNano()%100000)
+	tbl2 := fmt.Sprintf("mw_lock_tbl2_%d", time.Now().UnixNano()%100000)
+
+	plan1 := seedApprovedPlatformExecutionPlan(
+		t, ctx, platformDB, "alias-1", 1, contracts.ModeNormal, contracts.DirectionApply,
+		fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY);", tbl1),
+		fmt.Sprintf("DROP TABLE %s;", tbl1),
+		"", contracts.BatchConfig{},
+	)
+	plan2 := seedApprovedPlatformExecutionPlan(
+		t, ctx, platformDB, "alias-2", 2, contracts.ModeNormal, contracts.DirectionApply,
+		fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY);", tbl2),
+		fmt.Sprintf("DROP TABLE %s;", tbl2),
+		string(plan1.MigrationID), contracts.BatchConfig{},
+	)
+
+	t.Cleanup(func() {
+		_, _ = targetDB.ExecContext(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS %s, %s;", tbl1, tbl2))
+	})
+
+	if _, err := jobStore.Publish(ctx, jobs.PublishInput{Plan: plan1, IdempotencyKey: "idem-mw-1"}); err != nil {
+		t.Fatalf("publish job 1: %v", err)
+	}
+	if _, err := jobStore.Publish(ctx, jobs.PublishInput{Plan: plan2, IdempotencyKey: "idem-mw-2"}); err != nil {
+		t.Fatalf("publish job 2: %v", err)
+	}
+
+	worker1Active := make(chan struct{})
+	worker1Resume := make(chan struct{})
+
+	exec1 := PlanExecutorFunc(func(execCtx context.Context, env ExecutionEnv) (ExecutionResult, error) {
+		close(worker1Active)
+		select {
+		case <-worker1Resume:
+		case <-execCtx.Done():
+			return ExecutionResult{}, execCtx.Err()
+		}
+		ord := NewOrdinaryExecutor()
+		return ord.Execute(execCtx, env)
+	})
+
+	exec2 := NewOrdinaryExecutor()
+
+	w1, err := NewWorker(WorkerConfig{
+		WorkerID:     "worker-real-1",
+		Concurrency:  1,
+		Queue:        jobStore,
+		ConnProvider: provider,
+		Executor:     exec1,
+	})
+	if err != nil {
+		t.Fatalf("new worker 1: %v", err)
+	}
+
+	w2, err := NewWorker(WorkerConfig{
+		WorkerID:     "worker-real-2",
+		Concurrency:  1,
+		Queue:        jobStore,
+		ConnProvider: provider,
+		Executor:     exec2,
+	})
+	if err != nil {
+		t.Fatalf("new worker 2: %v", err)
+	}
+
+	w1Done := make(chan struct{})
+	go func() {
+		defer close(w1Done)
+		_, _ = w1.ProcessOnce(ctx, "worker-real-1")
+	}()
+
+	select {
+	case <-worker1Active:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for worker 1 to acquire target lock")
+	}
+
+	processed2, err2 := w2.ProcessOnce(ctx, "worker-real-2")
+	if err2 != nil {
+		t.Fatalf("w2.ProcessOnce returned error: %v", err2)
+	}
+	if !processed2 {
+		t.Fatal("w2.ProcessOnce should have claimed and processed an attempt")
+	}
+
+	var job2ID, job2Status, job2ErrorCode string
+	if err := platformDB.QueryRowContext(ctx, "SELECT id, status, coalesce(last_error_code, '') FROM jobs WHERE request_id = $1", string(plan2.RequestID)).Scan(&job2ID, &job2Status, &job2ErrorCode); err != nil {
+		t.Fatalf("get job 2: %v", err)
+	}
+	if job2Status != string(contracts.JobStatusRetryWait) {
+		t.Fatalf("job 2 status = %s, want RETRY_WAIT (due to lock contention)", job2Status)
+	}
+	if job2ErrorCode != "TARGET_LOCK_BUSY" {
+		t.Fatalf("job 2 last error code = %q, want TARGET_LOCK_BUSY", job2ErrorCode)
+	}
+
+	close(worker1Resume)
+	<-w1Done
+
+	var job1Status string
+	if err := platformDB.QueryRowContext(ctx, "SELECT status FROM jobs WHERE request_id = $1", string(plan1.RequestID)).Scan(&job1Status); err != nil {
+		t.Fatalf("get job 1: %v", err)
+	}
+	if job1Status != string(contracts.JobStatusSuccess) {
+		t.Fatalf("job 1 status = %s, want SUCCESS", job1Status)
+	}
+
+	_, _ = platformDB.ExecContext(ctx, "UPDATE jobs SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", job2ID)
+
+	processed2After, err2After := w2.ProcessOnce(ctx, "worker-real-2")
+	if err2After != nil || !processed2After {
+		t.Fatalf("w2.ProcessOnce after lock release: processed=%v err=%v", processed2After, err2After)
+	}
+
+	var job2FinalStatus string
+	if err := platformDB.QueryRowContext(ctx, "SELECT status FROM jobs WHERE request_id = $1", string(plan2.RequestID)).Scan(&job2FinalStatus); err != nil {
+		t.Fatalf("get job 2 final: %v", err)
+	}
+	if job2FinalStatus != string(contracts.JobStatusSuccess) {
+		t.Fatalf("job 2 final status = %s, want SUCCESS", job2FinalStatus)
+	}
+
+	var count1, count2 int
+	_ = targetDB.QueryRowContext(ctx, fmt.Sprintf("SELECT count(*) FROM %s", tbl1)).Scan(&count1)
+	_ = targetDB.QueryRowContext(ctx, fmt.Sprintf("SELECT count(*) FROM %s", tbl2)).Scan(&count2)
 }

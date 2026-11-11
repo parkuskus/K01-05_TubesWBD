@@ -47,9 +47,16 @@ func TestPostgresMigrationServiceCommitAndRollback(t *testing.T) {
 	ctx := context.Background()
 	if err := requireUnusedMigrationSchema(ctx, adminDB); err != nil {
 		if errors.Is(err, errMigrationTestSchemaExists) {
-			t.Skip("history schema already exists; refusing to modify it")
+			if strings.Contains(dsn, "target_test") || strings.Contains(dsn, "platform_test") {
+				if _, dropErr := adminDB.ExecContext(ctx, `DROP SCHEMA IF EXISTS if3110_platform CASCADE`); dropErr != nil {
+					t.Fatalf("could not reset test target schema: %v", dropErr)
+				}
+			} else {
+				t.Skip("history schema already exists; refusing to modify it")
+			}
+		} else {
+			t.Fatal(err)
 		}
-		t.Fatal(err)
 	}
 
 	randomBytes := make([]byte, 8)

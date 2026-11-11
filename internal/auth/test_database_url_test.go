@@ -10,7 +10,7 @@ import (
 )
 
 func testDatabaseURL(dotenvPath string, lookup func(string) (string, bool)) (string, error) {
-	if dsn, ok := lookup("PLATFORM_TEST_DATABASE_URL"); ok && dsn != "" {
+	if dsn, ok := lookup("PLATFORM_TEST_DATABASE_URL"); ok {
 		return dsn, nil
 	}
 	values, err := godotenv.Read(dotenvPath)
