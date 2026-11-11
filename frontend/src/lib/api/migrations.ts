@@ -161,6 +161,7 @@ export type DefinitionDTO = {
 };
 export type OperationDTO = {
   id: string;
+  job_id?: string;
   database_id: string;
   migration_id: string;
   revision: number;
@@ -217,9 +218,7 @@ function draft(input: DraftInput) {
   };
 }
 
-type JobLink = Pick<Job, "job_id" | "request_id">;
-
-function review(item: OperationDTO, jobs: JobLink[]): OperationRequest {
+function review(item: OperationDTO): OperationRequest {
   const migration = definition(item.migration);
   return {
     id: item.id,
@@ -231,7 +230,7 @@ function review(item: OperationDTO, jobs: JobLink[]): OperationRequest {
     direction: item.direction,
     status: item.status,
     created_at: item.created_at,
-    job_id: jobs.find((job) => job.request_id === item.id)?.job_id ?? null,
+    job_id: item.job_id || null,
     round: item.review_round,
     plan_checksum: item.checksum,
     compatibility_notes: migration.compatibility_notes,
@@ -261,8 +260,6 @@ export function migrationApi(api: ApiClient) {
   const definitionPath = (id: string, migration: string) =>
     `${database(id)}/migrations/${resourceID(migration)}`;
   const operation = (id: string) => `/operation-requests/${resourceID(id)}`;
-  const jobs = (id: string, signal?: AbortSignal) =>
-    resource<{ jobs: JobLink[] }>(api, `${database(id)}/jobs`, signal);
   return {
     list: async (id: string, signal?: AbortSignal) => {
       const data = await resource<{ migrations: DefinitionDTO[] }>(
@@ -316,16 +313,16 @@ export function migrationApi(api: ApiClient) {
       };
     },
     operations: async (id: string, signal?: AbortSignal) => {
-      const [data, queued] = await Promise.all([
-        resource<{ requests: OperationDTO[] }>(api, `${database(id)}/operation-requests`, signal),
-        jobs(id, signal),
-      ]);
-      return { requests: data.requests.map((item) => review(item, queued.jobs)) };
+      const data = await resource<{ requests: OperationDTO[] }>(
+        api,
+        `${database(id)}/operation-requests`,
+        signal,
+      );
+      return { requests: data.requests.map(review) };
     },
     operation: async (id: string, signal?: AbortSignal) => {
       const { request } = await resource<{ request: OperationDTO }>(api, operation(id), signal);
-      const queued = await jobs(request.database_id, signal);
-      return review(request, queued.jobs);
+      return review(request);
     },
     requestOperation: async (id: string, input: OperationInput) => {
       const { request } = await mutationResource<{ request: OperationDTO }>(
@@ -333,7 +330,7 @@ export function migrationApi(api: ApiClient) {
         `${database(id)}/operation-requests`,
         json("POST", input),
       );
-      return review(request, []);
+      return review(request);
     },
     approve: (request: OperationRequest, group_id: string) =>
       api.request(

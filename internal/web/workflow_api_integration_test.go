@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"if3110.local/db-platform/db/migrations"
@@ -98,7 +99,10 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := jobs.NewPostgresJobStore(db)
-	evidence := execution.NewTargetEvidenceReader(manager)
+	evidence, err := execution.NewTargetCommitEvidenceReader(manager)
+	if err != nil {
+		t.Fatal(err)
+	}
 	mustHandler := func(handler http.Handler, err error) http.Handler {
 		t.Helper()
 		if err != nil {
@@ -218,6 +222,16 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 			t.Fatalf("job: %s", w.Body.String())
 		}
 		request(viewerID, "GET", "/api/v1/jobs/"+string(queued.Data.Job.JobID)+"/attempts", nil, "", 200)
+		linked := request(admin, "GET", path, nil, "", 200)
+		var linkedBody struct {
+			Data struct {
+				Request approval.Request `json:"request"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(linked.Body.Bytes(), &linkedBody); err != nil || linkedBody.Data.Request.JobID != queued.Data.Job.JobID {
+			t.Fatalf("request lost job link: %s", linked.Body.String())
+		}
+
 		return queued.Data.Job
 	}
 	table := pgx.Identifier{schema, "stage7_items"}.Sanitize()
@@ -291,6 +305,69 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 	}
 	request(admin, "PATCH", base+"/migrations/"+failed.ID, map[string]any{"expected_revision": 1, "title": "Replace SQL", "up_sql": "SELECT 2", "down_sql": "SELECT 3", "mode": "NORMAL"}, "", 409)
 	request(viewerID, "POST", base+"/migrations", definition.Input{Title: "Forbidden", UpSQL: "SELECT 1", DownSQL: "SELECT 2", Mode: "NORMAL", BatchPlan: json.RawMessage(`{}`)}, "", 403)
+
+	insertHistory := func(executionID, migrationID, direction, origin string, at time.Time) {
+		t.Helper()
+		_, err := target.ExecContext(ctx, `INSERT INTO if3110_platform.migration_history_v2(execution_id,job_id,request_id,migration_id,revision_id,version,direction,mode,executed_sql,plan_checksum,actor_id,reverts_execution_id,committed_at) VALUES($1,'paging-job','paging-request',$2,'paging:1',5,$3,'NORMAL','SELECT 1','paging-checksum',$4,$5,$6)`, executionID, migrationID, direction, string(admin), origin, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	pageBase := time.Now().UTC().Add(time.Hour)
+	insertHistory("paging-original", "9001", "APPLY", "", pageBase)
+	for i := 1; i <= 55; i++ {
+		insertHistory(fmt.Sprintf("paging-noise-%02d", i), "9002", "APPLY", "", pageBase.Add(time.Duration(i)*time.Second))
+	}
+	insertHistory("paging-rollback", "9001", "ROLLBACK", "paging-original", pageBase.Add(time.Minute))
+	for _, hide := range []bool{false, true} {
+		cursor := ""
+		seen := map[contracts.ExecutionID]bool{}
+		for pageNo := 0; pageNo < 3; pageNo++ {
+			path := fmt.Sprintf("%s/history?hide_rollback=%t", base, hide)
+			if cursor != "" {
+				path += "&cursor=" + cursor
+			}
+			w := request(viewerID, "GET", path, nil, "", 200)
+			var body struct {
+				Data struct {
+					Events []struct {
+						ExecutionID contracts.ExecutionID `json:"execution_id"`
+					} `json:"events"`
+					NextCursor string `json:"next_cursor"`
+					Head       struct {
+						ExecutionID contracts.ExecutionID `json:"execution_id"`
+					} `json:"active_head"`
+					Origins map[string]contracts.ExecutionID `json:"rollback_origins"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if len(body.Data.Events) > 50 || body.Data.Head.ExecutionID != activeHead.ExecutionID || body.Data.Origins["9001"] != "paging-original" {
+				t.Fatalf("paging metadata changed: %s", w.Body.String())
+			}
+			for _, e := range body.Data.Events {
+				if seen[e.ExecutionID] {
+					t.Fatalf("duplicate event %s", e.ExecutionID)
+				}
+				if hide && (e.ExecutionID == "paging-original" || e.ExecutionID == "paging-rollback") {
+					t.Fatal("cross-page rollback pair visible")
+				}
+				seen[e.ExecutionID] = true
+			}
+			cursor = body.Data.NextCursor
+			if cursor == "" {
+				break
+			}
+		}
+		want := 63
+		if hide {
+			want = 59
+		}
+		if len(seen) != want || cursor != "" {
+			t.Fatalf("paging count=%d want=%d; cursor=%q", len(seen), want, cursor)
+		}
+	}
 	if err := p.SetGrant(ctx, admin, groups[viewerID], connection.ID, contracts.AccessNone); err != nil {
 		t.Fatal(err)
 	}

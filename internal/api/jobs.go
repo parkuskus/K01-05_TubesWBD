@@ -67,10 +67,7 @@ func (h *jobHandler) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(parts) == 1 {
-		job.ErrorCode = safeAttemptErrorCode(job.ErrorCode)
-		if job.ErrorMessage != "" {
-			job.ErrorMessage = "Operasi gagal. Periksa detail attempt untuk statusnya."
-		}
+		sanitizeJobSummary(&job)
 		writeData(w, struct {
 			Job contracts.JobSummary `json:"job"`
 		}{job})

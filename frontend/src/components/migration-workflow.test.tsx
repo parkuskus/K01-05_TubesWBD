@@ -73,7 +73,6 @@ const operation: OperationDTO = {
   ],
 };
 let head = { execution_id: "E0", migration_id: "", version: 0, unresolved_reason: "" };
-let queuedJobs: Job[] = [];
 let historyTest = false;
 const job: Job = {
   job_id: "j1",
@@ -113,7 +112,6 @@ function transport(handler: Handler, level = 2) {
       return Promise.resolve(
         data({ events: [], next_cursor: null, active_head: head, rollback_origins: { m1: "E1" } }),
       );
-    if (path === "/api/v1/databases/1/jobs") return Promise.resolve(data({ jobs: queuedJobs }));
     return Promise.resolve(handler(path, init));
   });
   vi.stubGlobal("fetch", fetcher);
@@ -140,7 +138,6 @@ const errorResponse = (status: number, code: string) =>
 beforeEach(() => {
   vi.clearAllMocks();
   head = { execution_id: "E0", migration_id: "", version: 0, unresolved_reason: "" };
-  queuedJobs = [];
   historyTest = false;
   api.setCsrfToken("test-csrf");
   params = new URLSearchParams();
@@ -378,8 +375,13 @@ it("checks the request after an ambiguous enqueue and never automatically publis
       queued = true;
       throw new TypeError("Connection lost");
     }
-    queuedJobs = queued ? [job] : [];
-    return data({ request: { ...operation, status: queued ? "QUEUED" : "APPROVED" } });
+    return data({
+      request: {
+        ...operation,
+        status: queued ? "QUEUED" : "APPROVED",
+        job_id: queued ? "j1" : undefined,
+      },
+    });
   });
   mount(<OperationWorkspace id="req1" />);
   await userEvent.click(await screen.findByRole("button", { name: "Masukkan ke antrean" }));
@@ -571,12 +573,11 @@ it.each([403, 404, 503])(
 );
 
 it("loads the review inbox for the selected accessible database and links to its job", async () => {
-  queuedJobs = [job];
   params = new URLSearchParams({ database: "1" });
-  transport((path) =>
+  const fetcher = transport((path) =>
     path === "/api/v1/databases"
       ? data({ databases: [{ id: "1", name: "Inventory", level: 1 }] })
-      : data({ requests: [{ ...operation, status: "QUEUED" }] }),
+      : data({ requests: [{ ...operation, status: "QUEUED", job_id: "j1" }] }),
   );
   mount(<ActivityWorkspace />);
   expect((await screen.findByRole("link", { name: "Pantau job" })).getAttribute("href")).toBe(
@@ -585,6 +586,7 @@ it("loads the review inbox for the selected accessible database and links to its
   expect(screen.getByRole("link", { name: definition.title }).getAttribute("href")).toBe(
     "/operation-requests/req1",
   );
+  expect(fetcher.mock.calls.some(([path]) => path.endsWith("/jobs"))).toBe(false);
 });
 
 it("hides previously loaded job details when access is revoked", async () => {

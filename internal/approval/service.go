@@ -218,7 +218,7 @@ func (s *Service) load(ctx context.Context, q interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }, requestID string) (Request, error) {
 	var item Request
-	err := q.QueryRowContext(ctx, `SELECT `+requestFields+` FROM operation_requests WHERE id=$1`, requestID).Scan(&item.ID, &item.DatabaseID, &item.MigrationID, &item.Revision, &item.Direction, &item.ExpectedHead, &item.OriginExecutionID, &item.ConnectionRevision, &item.PolicyVersion, &item.RevisionChecksum, &item.Checksum, &item.Status, &item.Round, &item.CreatedBy, &item.CreatedAt)
+	err := q.QueryRowContext(ctx, `SELECT `+requestFields+`,COALESCE((SELECT j.id FROM jobs j WHERE j.request_id=operation_requests.id::text AND j.database_id=operation_requests.database_id::text),'') FROM operation_requests WHERE id=$1`, requestID).Scan(&item.ID, &item.DatabaseID, &item.MigrationID, &item.Revision, &item.Direction, &item.ExpectedHead, &item.OriginExecutionID, &item.ConnectionRevision, &item.PolicyVersion, &item.RevisionChecksum, &item.Checksum, &item.Status, &item.Round, &item.CreatedBy, &item.CreatedAt, &item.JobID)
 	if err != nil {
 		return Request{}, approvalError(err)
 	}

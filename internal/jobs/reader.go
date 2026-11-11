@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"if3110.local/db-platform/internal/contracts"
 )
@@ -237,3 +238,31 @@ func (s *PostgresJobStore) ListDatabaseJobs(ctx context.Context, databaseID cont
 	return summaries, nil
 }
 
+func (s *PostgresJobStore) ListDatabaseJobsPage(ctx context.Context, databaseID contracts.DatabaseID, beforeTime time.Time, beforeID contracts.JobID, limit int) ([]contracts.JobSummary, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("job store database is required")
+	}
+	if limit < 1 || limit > 101 {
+		return nil, errors.New("invalid job page limit")
+	}
+	var cursorTime any
+	if !beforeTime.IsZero() {
+		cursorTime = beforeTime
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
+		WHERE database_id=$1 AND ($2::timestamptz IS NULL OR (created_at,id)<($2::timestamptz,$3::text))
+		ORDER BY created_at DESC,id DESC LIMIT $4`, databaseID, cursorTime, beforeID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query database job page: %w", err)
+	}
+	defer rows.Close()
+	items := make([]contracts.JobSummary, 0)
+	for rows.Next() {
+		job, err := scanJob(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan database job page: %w", err)
+		}
+		items = append(items, job.Summary())
+	}
+	return items, rows.Err()
+}

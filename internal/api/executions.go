@@ -2,31 +2,39 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"if3110.local/db-platform/internal/auth"
 	"if3110.local/db-platform/internal/contracts"
-	"if3110.local/db-platform/internal/execution"
 	"if3110.local/db-platform/internal/jobs"
 )
 
 type ExecutionJobs interface {
 	GetByID(context.Context, contracts.JobID) (jobs.Job, error)
 	ListJobAttempts(context.Context, contracts.JobID) ([]contracts.JobAttemptSummary, error)
-	ListDatabaseJobs(context.Context, contracts.DatabaseID) ([]contracts.JobSummary, error)
+	ListDatabaseJobsPage(context.Context, contracts.DatabaseID, time.Time, contracts.JobID, int) ([]contracts.JobSummary, error)
+}
+
+type ExecutionEvidence interface {
+	contracts.CommitHistoryPageReader
+	ActiveHead(context.Context, contracts.DatabaseID) (contracts.ActiveHeadState, error)
+	RollbackOrigins(context.Context, contracts.DatabaseID, int64) (map[string]contracts.ExecutionID, error)
 }
 
 type executionHandler struct {
 	jobs       ExecutionJobs
-	evidence   contracts.CommitEvidenceReader
+	evidence   ExecutionEvidence
 	authorizer contracts.Authorizer
 }
 
-func NewExecutionHandler(store ExecutionJobs, evidence contracts.CommitEvidenceReader, authorizer contracts.Authorizer, sessions Sessions) (http.Handler, error) {
+func NewExecutionHandler(store ExecutionJobs, evidence ExecutionEvidence, authorizer contracts.Authorizer, sessions Sessions) (http.Handler, error) {
 	if store == nil || evidence == nil || authorizer == nil || sessions == nil {
 		return nil, errors.New("execution API requires readers, authorizer, and sessions")
 	}
@@ -85,7 +93,7 @@ func (h *executionHandler) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if jobRoute {
-		if parts[1] == "" || len(parts[1]) > 128 || r.URL.RawQuery != "" {
+		if !validOpaqueID(parts[1]) || r.URL.RawQuery != "" {
 			WriteError(w, 400, "INVALID_REQUEST", "Parameter job tidak valid.")
 			return
 		}
@@ -106,7 +114,8 @@ func (h *executionHandler) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			out := make([]attemptJSON, 0, len(items))
 			for _, item := range items {
-				out = append(out, attemptJSON{item.AttemptID, item.JobID, item.ExecutionID, item.AttemptNo, item.Status, item.ExecutedSQL, item.ErrorCode, item.ErrorMessage, item.StartedAt, item.FinishedAt})
+				safe := safeJobAttempt(item)
+				out = append(out, attemptJSON{item.AttemptID, item.JobID, item.ExecutionID, item.AttemptNo, item.Status, item.ExecutedSQL, safe.ErrorCode, safe.ErrorMessage, item.StartedAt, item.FinishedAt})
 			}
 			writeData(w, struct {
 				Attempts []attemptJSON `json:"attempts"`
@@ -114,6 +123,7 @@ func (h *executionHandler) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		summary := job.Summary()
+		sanitizeJobSummary(&summary)
 		canEdit, err := h.canEdit(r.Context(), actor, job.DatabaseID)
 		if err != nil {
 			h.fail(w, err)
@@ -152,11 +162,20 @@ func (h *executionHandler) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if parts[2] == "jobs" {
-		if r.URL.RawQuery != "" {
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || len(query) > 1 || len(query["cursor"]) > 1 || len(query) == 1 && (len(query["cursor"]) != 1 || query.Get("cursor") == "") {
 			WriteError(w, 400, "INVALID_REQUEST", "Parameter query tidak didukung.")
 			return
 		}
-		items, err := h.jobs.ListDatabaseJobs(r.Context(), id)
+		var cursor jobPageCursor
+		if token := query.Get("cursor"); token != "" {
+			data, err := base64.RawURLEncoding.DecodeString(token)
+			if len(token) > 512 || err != nil || json.Unmarshal(data, &cursor) != nil || cursor.CreatedAt.IsZero() || !validOpaqueID(string(cursor.JobID)) {
+				WriteError(w, 400, "INVALID_REQUEST", "Cursor job tidak valid.")
+				return
+			}
+		}
+		items, err := h.jobs.ListDatabaseJobsPage(r.Context(), id, cursor.CreatedAt, cursor.JobID, historyPageSize+1)
 		if err != nil {
 			h.fail(w, err)
 			return
@@ -164,12 +183,22 @@ func (h *executionHandler) serve(w http.ResponseWriter, r *http.Request) {
 		if items == nil {
 			items = []contracts.JobSummary{}
 		}
+		var next *string
+		if len(items) > historyPageSize {
+			items = items[:historyPageSize]
+			last := items[len(items)-1]
+			data, _ := json.Marshal(jobPageCursor{last.CreatedAt, last.JobID})
+			token := base64.RawURLEncoding.EncodeToString(data)
+			next = &token
+		}
 		for i := range items {
+			sanitizeJobSummary(&items[i])
 			items[i].Capabilities = contracts.JobCapabilities{}
 		}
 		writeData(w, struct {
-			Jobs []contracts.JobSummary `json:"jobs"`
-		}{items})
+			Jobs       []contracts.JobSummary `json:"jobs"`
+			NextCursor *string                `json:"next_cursor"`
+		}{items, next})
 		return
 	}
 	h.history(w, r, id)
@@ -184,54 +213,50 @@ func (h *executionHandler) canEdit(ctx context.Context, actor contracts.UserID, 
 }
 
 func (h *executionHandler) history(w http.ResponseWriter, r *http.Request, id contracts.DatabaseID) {
-	query, err := strconv.ParseInt(r.URL.Query().Get("cursor"), 10, 64)
-	if r.URL.Query().Get("cursor") == "" {
-		query, err = 0, nil
-	}
-	hide := r.URL.Query().Get("hide_rollback")
-	for name, values := range r.URL.Query() {
-		if (name != "cursor" && name != "hide_rollback") || len(values) != 1 {
-			WriteError(w, 400, "INVALID_REQUEST", "Parameter history tidak valid.")
-			return
-		}
-	}
-	if err != nil || query < 0 || hide != "" && hide != "true" && hide != "false" {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || hasUnexpectedQuery(query, "cursor", "hide_rollback") || len(query["cursor"]) > 1 || len(query["hide_rollback"]) > 1 || len(query["cursor"]) == 1 && query.Get("cursor") == "" {
 		WriteError(w, 400, "INVALID_REQUEST", "Parameter history tidak valid.")
 		return
+	}
+	hide, err := parseHideRollback(query.Get("hide_rollback"))
+	if err != nil {
+		WriteError(w, 400, "INVALID_REQUEST", "Parameter history tidak valid.")
+		return
+	}
+	var cursor historyCursor
+	if token := query.Get("cursor"); token != "" {
+		cursor, err = decodeHistoryCursor(token)
+		if err != nil || !strings.HasPrefix(cursor.RecordID, "commit:") {
+			WriteError(w, 400, "INVALID_REQUEST", "Cursor history tidak valid.")
+			return
+		}
 	}
 	head, err := h.evidence.ActiveHead(r.Context(), id)
 	if err != nil {
 		h.fail(w, err)
 		return
 	}
-	events, err := h.evidence.ListCommitHistory(r.Context(), id)
+	origins, err := h.evidence.RollbackOrigins(r.Context(), id, head.Version+1)
 	if err != nil {
 		h.fail(w, err)
 		return
 	}
-	origins := make(map[string]contracts.ExecutionID)
-	for _, event := range events {
-		if event.Direction == contracts.DirectionRollback && event.RevertsExecutionID != "" {
-			origins[string(event.MigrationID)] = event.RevertsExecutionID
-		}
+	events, err := h.evidence.ListCommitHistoryPage(r.Context(), id, cursor.EventTime, cursor.RecordID, historyPageSize+1, hide)
+	if err != nil {
+		h.fail(w, err)
+		return
 	}
-	if hide == "true" {
-		events = execution.FilterHideRollbacks(events)
-	}
-	out := make([]historyJSON, 0)
 	var next *string
-	var last int64
+	if len(events) > historyPageSize {
+		events = events[:historyPageSize]
+		last := events[len(events)-1]
+		data, _ := json.Marshal(historyCursor{last.CommittedAt, "commit:" + strconv.FormatInt(last.ID, 10)})
+		token := base64.RawURLEncoding.EncodeToString(data)
+		next = &token
+	}
+	out := make([]historyJSON, 0, len(events))
 	for _, event := range events {
-		if event.ID <= query {
-			continue
-		}
-		if len(out) == 50 {
-			cursor := strconv.FormatInt(last, 10)
-			next = &cursor
-			break
-		}
 		out = append(out, historyJSON{event.ExecutionID, event.JobID, event.MigrationID, event.RevisionID, strconv.FormatInt(event.Version, 10), event.Direction, event.Mode, event.ExecutedSQL, event.ActorID, event.RevertsExecutionID, event.CommittedAt})
-		last = event.ID
 	}
 	writeData(w, struct {
 		Events          []historyJSON                    `json:"events"`
@@ -255,5 +280,17 @@ func (h *executionHandler) fail(w http.ResponseWriter, err error) {
 		WriteError(w, 404, "NOT_FOUND", "Job tidak ditemukan.")
 	default:
 		WriteError(w, 503, "SERVICE_UNAVAILABLE", "Layanan sementara tidak tersedia.")
+	}
+}
+
+type jobPageCursor struct {
+	CreatedAt time.Time       `json:"created_at"`
+	JobID     contracts.JobID `json:"job_id"`
+}
+
+func sanitizeJobSummary(job *contracts.JobSummary) {
+	job.ErrorCode = safeAttemptErrorCode(job.ErrorCode)
+	if job.ErrorMessage != "" {
+		job.ErrorMessage = "Operasi gagal. Periksa detail attempt untuk statusnya."
 	}
 }

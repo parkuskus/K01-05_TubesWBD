@@ -63,6 +63,10 @@ CREATE INDEX IF NOT EXISTS migration_history_v2_reverts_idx
     ON if3110_platform.migration_history_v2 (reverts_execution_id)
     WHERE reverts_execution_id <> '';
 
+CREATE INDEX IF NOT EXISTS migration_history_v2_rollback_version_idx
+    ON if3110_platform.migration_history_v2 (version, id DESC)
+    WHERE direction = 'ROLLBACK';
+
 CREATE TABLE IF NOT EXISTS if3110_platform.execution_commits (
     execution_id TEXT NOT NULL CHECK (length(btrim(execution_id)) > 0),
     phase TEXT NOT NULL CHECK (phase IN ('NORMAL', 'BATCH_UP', 'BATCH_DOWN', 'FINALIZE')),

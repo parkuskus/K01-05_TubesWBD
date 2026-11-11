@@ -109,6 +109,43 @@ func TestPostgresJobReaderScopesAndOrdersAttempts(t *testing.T) {
 	if err != nil || len(databaseAttempts) != 2 || databaseAttempts[0].AttemptNo != 2 || databaseAttempts[1].AttemptNo != 1 {
 		t.Fatalf("ListDatabaseAttempts() = %+v, %v", databaseAttempts, err)
 	}
+
+	for i := 0; i < 60; i++ {
+		_, err := db.ExecContext(ctx, `INSERT INTO jobs(id,request_id,execution_id,database_id,direction,mode,status,actor_id,idempotency_key,idempotency_hash,plan_payload,created_at) VALUES($1,$2,$3,$4,'APPLY','NORMAL','PENDING','actor',$5,repeat('a',64),'{}',$6)`, fmt.Sprintf("page-job-%02d", i), fmt.Sprintf("page-request-%02d", i), fmt.Sprintf("page-exec-%02d", i), string(first.DatabaseID), fmt.Sprintf("page-key-%02d", i), started1)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := NewPostgresJobStore(db)
+	var before time.Time
+	var beforeID contracts.JobID
+	seen := map[contracts.JobID]bool{}
+	for {
+		page, err := store.ListDatabaseJobsPage(ctx, first.DatabaseID, before, beforeID, 17)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, j := range page {
+			if j.DatabaseID != first.DatabaseID || seen[j.JobID] {
+				t.Fatal("scope/duplicate job")
+			}
+			seen[j.JobID] = true
+		}
+		if len(page) < 17 {
+			break
+		}
+		last := page[len(page)-1]
+		before = last.CreatedAt
+		beforeID = last.JobID
+	}
+	if len(seen) != 61 {
+		t.Fatalf("job pages count=%d want=61", len(seen))
+	}
+	for _, limit := range []int{0, 102} {
+		if _, err := store.ListDatabaseJobsPage(ctx, first.DatabaseID, time.Time{}, "", limit); err == nil {
+			t.Fatal("invalid page limit accepted")
+		}
+	}
 	var pageReader contracts.DatabaseAttemptPageReader = NewPostgresJobStore(db)
 	page, err := pageReader.ListDatabaseAttemptsPage(ctx, first.DatabaseID, started1, "attempt:att-1", 1)
 	if err != nil || len(page) != 1 || page[0].AttemptID != "att-2" {

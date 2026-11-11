@@ -4,23 +4,29 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"if3110.local/db-platform/internal/contracts"
+	"if3110.local/db-platform/internal/execution"
 	"if3110.local/db-platform/internal/jobs"
 )
 
 type executionFixture struct {
-	level  contracts.AccessLevel
-	job    jobs.Job
-	head   contracts.ActiveHeadState
-	events []contracts.CommitHistoryEvent
-	reads  int
-	err    error
+	level    contracts.AccessLevel
+	job      jobs.Job
+	head     contracts.ActiveHeadState
+	events   []contracts.CommitHistoryEvent
+	reads    int
+	err      error
+	listed   []contracts.JobSummary
+	attempts []contracts.JobAttemptSummary
 }
 
 func (f *executionFixture) RequirePlatformAdmin(context.Context, contracts.UserID) error { return nil }
@@ -35,19 +41,69 @@ func (f *executionFixture) GetByID(context.Context, contracts.JobID) (jobs.Job, 
 }
 func (f *executionFixture) ListJobAttempts(context.Context, contracts.JobID) ([]contracts.JobAttemptSummary, error) {
 	f.reads++
+	if f.attempts != nil {
+		return f.attempts, f.err
+	}
 	return []contracts.JobAttemptSummary{{AttemptID: "a1", AttemptNo: 1, ExecutedSQL: "SELECT 1", Status: contracts.AttemptStatusRolledBack}}, f.err
 }
-func (f *executionFixture) ListDatabaseJobs(context.Context, contracts.DatabaseID) ([]contracts.JobSummary, error) {
+func (f *executionFixture) ListDatabaseJobsPage(_ context.Context, _ contracts.DatabaseID, before time.Time, beforeID contracts.JobID, limit int) ([]contracts.JobSummary, error) {
+	if limit != historyPageSize+1 {
+		panic("unbounded jobs")
+	}
 	f.reads++
-	return []contracts.JobSummary{f.job.Summary()}, f.err
+	if f.listed == nil {
+		return []contracts.JobSummary{f.job.Summary()}, f.err
+	}
+	page := make([]contracts.JobSummary, 0)
+	for _, job := range f.listed {
+		if before.IsZero() || job.CreatedAt.Before(before) || job.CreatedAt.Equal(before) && job.JobID < beforeID {
+			page = append(page, job)
+		}
+	}
+	if len(page) > limit {
+		page = page[:limit]
+	}
+	return page, f.err
 }
 func (f *executionFixture) ActiveHead(context.Context, contracts.DatabaseID) (contracts.ActiveHeadState, error) {
 	f.reads++
 	return f.head, f.err
 }
-func (f *executionFixture) ListCommitHistory(context.Context, contracts.DatabaseID) ([]contracts.CommitHistoryEvent, error) {
+func (f *executionFixture) ListCommitHistoryPage(_ context.Context, _ contracts.DatabaseID, after time.Time, recordID string, limit int, hide bool) ([]contracts.CommitHistoryEvent, error) {
 	f.reads++
-	return f.events, f.err
+	if limit != historyPageSize+1 {
+		panic("unbounded history")
+	}
+	events := append([]contracts.CommitHistoryEvent(nil), f.events...)
+	sort.Slice(events, func(i, j int) bool {
+		if events[i].CommittedAt.Equal(events[j].CommittedAt) {
+			return "commit:"+strconv.FormatInt(events[i].ID, 10) < "commit:"+strconv.FormatInt(events[j].ID, 10)
+		}
+		return events[i].CommittedAt.Before(events[j].CommittedAt)
+	})
+	if hide {
+		events = execution.FilterHideRollbacks(events)
+	}
+	page := make([]contracts.CommitHistoryEvent, 0)
+	for _, e := range events {
+		if after.IsZero() || e.CommittedAt.After(after) || e.CommittedAt.Equal(after) && "commit:"+strconv.FormatInt(e.ID, 10) > recordID {
+			page = append(page, e)
+		}
+	}
+	if len(page) > limit {
+		page = page[:limit]
+	}
+	return page, f.err
+}
+func (f *executionFixture) RollbackOrigins(_ context.Context, _ contracts.DatabaseID, nextVersion int64) (map[string]contracts.ExecutionID, error) {
+	f.reads++
+	origins := make(map[string]contracts.ExecutionID)
+	for _, e := range f.events {
+		if e.Version == nextVersion && e.Direction == contracts.DirectionRollback {
+			origins[string(e.MigrationID)] = e.RevertsExecutionID
+		}
+	}
+	return origins, f.err
 }
 func (f *executionFixture) BatchProgress(context.Context, contracts.DatabaseID, contracts.ExecutionID) (contracts.BatchCheckpointState, error) {
 	return contracts.BatchCheckpointState{}, f.err
@@ -114,9 +170,9 @@ func TestExecutionAPIUsesSafeWireDTOsAndMasksRecoveryForViewOnly(t *testing.T) {
 }
 
 func TestExecutionAPIHideRollbackBeforePagination(t *testing.T) {
-	f := &executionFixture{level: contracts.AccessViewOnly}
+	f := &executionFixture{level: contracts.AccessViewOnly, head: contracts.ActiveHeadState{Version: 1}}
 	for i := 1; i <= 55; i++ {
-		f.events = append(f.events, contracts.CommitHistoryEvent{ID: int64(i), ExecutionID: contracts.ExecutionID("E" + strconv.Itoa(i)), MigrationID: "2", Direction: contracts.DirectionApply, Version: 2})
+		f.events = append(f.events, contracts.CommitHistoryEvent{ID: int64(i), ExecutionID: contracts.ExecutionID("E" + strconv.Itoa(i)), MigrationID: "2", Direction: contracts.DirectionApply, Version: 2, CommittedAt: time.Date(2026, 11, 11, 0, 0, i, 0, time.UTC)})
 	}
 	f.events[51].Direction = contracts.DirectionRollback
 	f.events[51].RevertsExecutionID = "E2"
@@ -132,7 +188,7 @@ func TestExecutionAPIHideRollbackBeforePagination(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil {
 		t.Fatal(w.Body.String())
 	}
-	if len(body.Data.Events) != 50 || body.Data.NextCursor != "51" || body.Data.Origins["2"] != "E2" {
+	if len(body.Data.Events) != 50 || body.Data.NextCursor == "" || body.Data.Origins["2"] != "E2" {
 		t.Fatal(w.Body.String())
 	}
 	for _, event := range body.Data.Events {
@@ -140,7 +196,7 @@ func TestExecutionAPIHideRollbackBeforePagination(t *testing.T) {
 			t.Fatal("rollback pair was not hidden before pagination")
 		}
 	}
-	w = executionGET(h, "/api/v1/databases/2/history?hide_rollback=true&cursor=51")
+	w = executionGET(h, "/api/v1/databases/2/history?hide_rollback=true&cursor="+body.Data.NextCursor)
 	if json.Unmarshal(w.Body.Bytes(), &body) != nil || len(body.Data.Events) != 3 || body.Data.Events[0].ExecutionID != "E53" {
 		t.Fatal(w.Body.String())
 	}
@@ -221,5 +277,77 @@ func TestExecutionAPIBatchRollbackKeepsCompensationOrigin(t *testing.T) {
 	w := executionGET(executionAPI(t, f, &testSessions{user: "1"}), "/api/v1/jobs/rollback-job")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"origin_execution_id":"original-batch"`) || !strings.Contains(w.Body.String(), `"request_compensation":true`) {
 		t.Fatal(w.Body.String())
+	}
+}
+
+func TestExecutionAPIJobsPageKeepsTiesAndSanitizesErrors(t *testing.T) {
+	now := time.Date(2026, 11, 11, 1, 0, 0, 0, time.UTC)
+	f := &executionFixture{level: contracts.AccessViewOnly}
+	for i := 60; i > 0; i-- {
+		f.listed = append(f.listed, contracts.JobSummary{JobID: contracts.JobID(fmt.Sprintf("job-%02d", i)), CreatedAt: now, ErrorCode: "password=secret", ErrorMessage: "password=secret", Capabilities: contracts.JobCapabilities{RequestResume: true}})
+	}
+	h := executionAPI(t, f, &testSessions{user: "1"})
+	seen := map[contracts.JobID]bool{}
+	path := "/api/v1/databases/2/jobs"
+	for page := 0; page < 2; page++ {
+		w := executionGET(h, path)
+		var body struct {
+			Data struct {
+				Jobs       []contracts.JobSummary `json:"jobs"`
+				NextCursor *string                `json:"next_cursor"`
+			} `json:"data"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil || strings.Contains(w.Body.String(), "secret") {
+			t.Fatal(w.Body.String())
+		}
+		want := 50
+		if page == 1 {
+			want = 10
+		}
+		if len(body.Data.Jobs) != want {
+			t.Fatal(w.Body.String())
+		}
+		for _, job := range body.Data.Jobs {
+			if seen[job.JobID] || job.Capabilities.RequestResume {
+				t.Fatal("duplicate job or leaked recovery action")
+			}
+			seen[job.JobID] = true
+		}
+		if page == 0 {
+			if body.Data.NextCursor == nil {
+				t.Fatal("missing cursor")
+			}
+			path += "?cursor=" + *body.Data.NextCursor
+		} else if body.Data.NextCursor != nil {
+			t.Fatal("unexpected next cursor")
+		}
+	}
+	if len(seen) != 60 {
+		t.Fatal(len(seen))
+	}
+}
+
+func TestExecutionAPIRejectsMalformedPagingQueries(t *testing.T) {
+	f := &executionFixture{level: contracts.AccessViewOnly}
+	h := executionAPI(t, f, &testSessions{user: "1"})
+	for _, suffix := range []string{"jobs?cursor=", "jobs?cursor=bad", "jobs?cursor=x&cursor=y", "jobs?extra=x", "history?cursor=", "history?cursor=%zz", "history?hide_rollback=%zz", "history?cursor=x&cursor=y"} {
+		before := f.reads
+		if w := executionGET(h, "/api/v1/databases/2/"+suffix); w.Code != 400 || f.reads != before {
+			t.Fatalf("%s: status=%d reads=%d", suffix, w.Code, f.reads-before)
+		}
+	}
+}
+
+func TestExecutionAPISanitizesOperationalErrorsButPreservesAuthorizedSQL(t *testing.T) {
+	f := &executionFixture{level: contracts.AccessViewOnly, job: jobs.Job{ID: "j1", DatabaseID: "2", LastErrorCode: "password=secret", LastErrorMessage: "password=secret"}, attempts: []contracts.JobAttemptSummary{{AttemptID: "a1", ExecutedSQL: "SELECT 42", ErrorCode: "password=secret", ErrorMessage: "password=secret", Status: contracts.AttemptStatusFailed}}}
+	h := executionAPI(t, f, &testSessions{user: "1"})
+	for _, path := range []string{"/api/v1/jobs/j1", "/api/v1/jobs/j1/attempts"} {
+		w := executionGET(h, path)
+		if w.Code != 200 || strings.Contains(w.Body.String(), "secret") {
+			t.Fatal(w.Body.String())
+		}
+		if strings.HasSuffix(path, "/attempts") && !strings.Contains(w.Body.String(), "SELECT 42") {
+			t.Fatal("authorized SQL snapshot lost")
+		}
 	}
 }
