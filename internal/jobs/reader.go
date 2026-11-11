@@ -238,7 +238,16 @@ func (s *PostgresJobStore) ListDatabaseJobs(ctx context.Context, databaseID cont
 	return summaries, nil
 }
 
-func (s *PostgresJobStore) ListDatabaseJobsPage(ctx context.Context, databaseID contracts.DatabaseID, beforeTime time.Time, beforeID contracts.JobID, limit int) ([]contracts.JobSummary, error) {
+// ListDatabaseJobsPageFiltered returns a bounded page of jobs targeting databaseID,
+// optionally filtered by status, ordered by created_at DESC, id DESC.
+func (s *PostgresJobStore) ListDatabaseJobsPageFiltered(
+	ctx context.Context,
+	databaseID contracts.DatabaseID,
+	status contracts.JobStatus,
+	beforeTime time.Time,
+	beforeID contracts.JobID,
+	limit int,
+) ([]contracts.JobSummary, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("job store database is required")
 	}
@@ -249,9 +258,13 @@ func (s *PostgresJobStore) ListDatabaseJobsPage(ctx context.Context, databaseID 
 	if !beforeTime.IsZero() {
 		cursorTime = beforeTime
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
-		WHERE database_id=$1 AND ($2::timestamptz IS NULL OR (created_at,id)<($2::timestamptz,$3::text))
-		ORDER BY created_at DESC,id DESC LIMIT $4`, databaseID, cursorTime, beforeID, limit)
+	query := `SELECT ` + jobColumns + ` FROM jobs
+		WHERE database_id = $1
+		  AND ($2::text = '' OR status = $2::text)
+		  AND ($3::timestamptz IS NULL OR (created_at, id) < ($3::timestamptz, $4::text))
+		ORDER BY created_at DESC, id DESC
+		LIMIT $5`
+	rows, err := s.db.QueryContext(ctx, query, string(databaseID), string(status), cursorTime, string(beforeID), limit)
 	if err != nil {
 		return nil, fmt.Errorf("query database job page: %w", err)
 	}
@@ -265,4 +278,8 @@ func (s *PostgresJobStore) ListDatabaseJobsPage(ctx context.Context, databaseID 
 		items = append(items, job.Summary())
 	}
 	return items, rows.Err()
+}
+
+func (s *PostgresJobStore) ListDatabaseJobsPage(ctx context.Context, databaseID contracts.DatabaseID, beforeTime time.Time, beforeID contracts.JobID, limit int) ([]contracts.JobSummary, error) {
+	return s.ListDatabaseJobsPageFiltered(ctx, databaseID, "", beforeTime, beforeID, limit)
 }

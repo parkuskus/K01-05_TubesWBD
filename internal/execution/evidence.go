@@ -72,12 +72,36 @@ func (r *TargetCommitEvidenceReader) ListCommitHistory(ctx context.Context, data
 }
 
 func (r *TargetCommitEvidenceReader) ListCommitHistoryPage(ctx context.Context, databaseID contracts.DatabaseID, afterTime time.Time, afterRecordID string, limit int, hideRollback bool) ([]contracts.CommitHistoryEvent, error) {
-	if limit < 1 {
-		return nil, errors.New("history page limit must be positive")
-	}
 	pool, err := r.provider.Pool(ctx, databaseID)
 	if err != nil {
 		return nil, err
+	}
+	return ReadCommitHistoryPage(ctx, pool, afterTime, afterRecordID, limit, hideRollback)
+}
+
+func (r *TargetCommitEvidenceReader) BatchProgress(ctx context.Context, databaseID contracts.DatabaseID, executionID contracts.ExecutionID) (contracts.BatchCheckpointState, error) {
+	pool, err := r.provider.Pool(ctx, databaseID)
+	if err != nil {
+		return contracts.BatchCheckpointState{}, err
+	}
+	return ReadBatchProgress(ctx, pool, executionID)
+}
+
+func (r *TargetCommitEvidenceReader) RollbackOrigins(ctx context.Context, databaseID contracts.DatabaseID, nextVersion int64) (map[string]contracts.ExecutionID, error) {
+	pool, err := r.provider.Pool(ctx, databaseID)
+	if err != nil {
+		return nil, err
+	}
+	return ReadRollbackOrigins(ctx, pool, nextVersion)
+}
+
+// ReadCommitHistoryPage queries a bounded page of commit history using the timeline index.
+func ReadCommitHistoryPage(ctx context.Context, pool sqlQueryer, afterTime time.Time, afterRecordID string, limit int, hideRollback bool) ([]contracts.CommitHistoryEvent, error) {
+	if limit < 1 {
+		return nil, errors.New("history page limit must be positive")
+	}
+	if pool == nil {
+		return nil, ErrNilTargetConn
 	}
 	var cursorTime any
 	if !afterTime.IsZero() {
@@ -117,23 +141,15 @@ func (r *TargetCommitEvidenceReader) ListCommitHistoryPage(ctx context.Context, 
 	return events, nil
 }
 
-func (r *TargetCommitEvidenceReader) BatchProgress(ctx context.Context, databaseID contracts.DatabaseID, executionID contracts.ExecutionID) (contracts.BatchCheckpointState, error) {
-	pool, err := r.provider.Pool(ctx, databaseID)
-	if err != nil {
-		return contracts.BatchCheckpointState{}, err
-	}
-	return ReadBatchProgress(ctx, pool, executionID)
-}
-
-func (r *TargetCommitEvidenceReader) RollbackOrigins(ctx context.Context, databaseID contracts.DatabaseID, nextVersion int64) (map[string]contracts.ExecutionID, error) {
-	pool, err := r.provider.Pool(ctx, databaseID)
-	if err != nil {
-		return nil, err
-	}
+// ReadRollbackOrigins finds the eligible rollback origin execution ID for nextVersion using the rollback version index.
+func ReadRollbackOrigins(ctx context.Context, pool sqlRowQueryer, nextVersion int64) (map[string]contracts.ExecutionID, error) {
 	origins := make(map[string]contracts.ExecutionID)
+	if pool == nil {
+		return origins, ErrNilTargetConn
+	}
 	var migrationID string
 	var origin contracts.ExecutionID
-	err = pool.QueryRowContext(ctx, `SELECT rollback.migration_id,rollback.reverts_execution_id
+	err := pool.QueryRowContext(ctx, `SELECT rollback.migration_id,rollback.reverts_execution_id
 		FROM if3110_platform.migration_history_v2 rollback
 		JOIN if3110_platform.migration_history_v2 original
 		  ON original.execution_id=rollback.reverts_execution_id AND original.migration_id=rollback.migration_id
