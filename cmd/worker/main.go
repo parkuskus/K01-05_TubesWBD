@@ -86,7 +86,8 @@ func run() error {
 		return fmt.Errorf("configure operation revalidation: %w", err)
 	}
 	gates := execution.NewPostgresGateStore(db)
-	modeExecutor := execution.NewModeDispatchExecutor(execution.NewOrdinaryExecutor(), execution.NewBatchExecutor(gates, jobStore))
+	batchExec := execution.NewBatchExecutor(gates, jobStore).WithBoundaryRevalidator(approvals)
+	modeExecutor := execution.NewModeDispatchExecutor(execution.NewOrdinaryExecutor(), batchExec)
 	executor := execution.NewRecoveryExecutor(modeExecutor, gates)
 
 	worker, err := execution.NewWorker(execution.WorkerConfig{

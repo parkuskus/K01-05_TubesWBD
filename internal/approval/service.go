@@ -29,6 +29,9 @@ type Service struct {
 	validator  validator
 }
 
+var _ contracts.OperationRevalidator = (*Service)(nil)
+var _ contracts.BatchBoundaryRevalidator = (*Service)(nil)
+
 type requirementSnapshot struct {
 	group  int64
 	leader sql.NullInt64
@@ -641,5 +644,116 @@ func (s *Service) checkLiveSnapshot(ctx context.Context, request Request) error 
 	if missing != 0 {
 		return contracts.ErrStaleApproval
 	}
+	return approvalError(tx.Commit())
+}
+
+// RevalidateAtBatchBoundary checks live platform policy, database connection revision,
+// and approver group grants/leaders at batch boundaries while a migration job is executing.
+func (s *Service) RevalidateAtBatchBoundary(ctx context.Context, plan contracts.ExecutionPlan) error {
+	if err := plan.Validate(); err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return approvalError(err)
+	}
+	defer tx.Rollback()
+
+	// 1. Verify connection revision first so target physical connection changes
+	// are classified specifically as ErrStaleConnectionRevision (even though triggers
+	// on database_connections also bump platform_policy_version).
+	var currentConnRev int64
+	if err := tx.QueryRowContext(ctx, `SELECT revision FROM database_connections WHERE id = $1 FOR SHARE`, plan.TargetDatabaseID).Scan(&currentConnRev); err != nil {
+		return approvalError(err)
+	}
+	if currentConnRev != plan.TargetConnectionRevision {
+		return contracts.ErrStaleConnectionRevision
+	}
+
+	// 2. Verify platform policy version
+	var currentPolicy int64
+	if err := tx.QueryRowContext(ctx, `SELECT version FROM platform_policy_version WHERE id = true FOR SHARE`).Scan(&currentPolicy); err != nil {
+		return approvalError(err)
+	}
+	if currentPolicy != plan.PolicyVersion {
+		return contracts.ErrStalePolicyVersion
+	}
+
+	// 3. Verify operation request status and recorded snapshot
+	var reqStatus string
+	var reqPolicy int64
+	var reqConnRev int64
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT status, policy_version, connection_revision FROM operation_requests WHERE id = $1 FOR SHARE`,
+		plan.RequestID,
+	).Scan(&reqStatus, &reqPolicy, &reqConnRev)
+	if err != nil {
+		return approvalError(err)
+	}
+	if reqStatus != "APPROVED" && reqStatus != "QUEUED" {
+		return contracts.ErrApprovalInvalidated
+	}
+	if reqConnRev != plan.TargetConnectionRevision {
+		return contracts.ErrStaleConnectionRevision
+	}
+	if reqPolicy != plan.PolicyVersion {
+		return contracts.ErrStalePolicyVersion
+	}
+
+	// 4. Verify that required approver group grants and group leaders remain valid
+	rows, err := tx.QueryContext(ctx, `
+		SELECT r.group_id, r.leader_user_id, r.grant_level, g.leader_user_id, a.level
+		FROM approval_requirements r
+		LEFT JOIN groups g ON g.id = r.group_id
+		LEFT JOIN group_database_access a ON a.group_id = r.group_id AND a.database_id = $1
+		WHERE r.request_id = $2
+		ORDER BY r.group_id
+	`, plan.TargetDatabaseID, plan.RequestID)
+	if err != nil {
+		return approvalError(err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var reqGroupID, reqLeaderID int64
+		var reqLevel int
+		var liveLeader sql.NullInt64
+		var liveLevel sql.NullInt64
+		if err := rows.Scan(&reqGroupID, &reqLeaderID, &reqLevel, &liveLeader, &liveLevel); err != nil {
+			return approvalError(err)
+		}
+		// Grant revoked or reduced
+		if !liveLevel.Valid || int(liveLevel.Int64) < reqLevel {
+			return contracts.ErrApprovalInvalidated
+		}
+		// Leader revoked or changed
+		if !liveLeader.Valid || liveLeader.Int64 != reqLeaderID {
+			return contracts.ErrApprovalInvalidated
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return approvalError(err)
+	}
+	rows.Close()
+
+	// 5. Ensure no new unapproved group has been granted access to the database
+	var unapprovedCount int
+	err = tx.QueryRowContext(ctx, `
+		SELECT count(*)
+		FROM group_database_access a
+		WHERE a.database_id = $1 AND a.level IN (1, 2)
+		  AND NOT EXISTS (
+			SELECT 1 FROM approval_requirements r
+			WHERE r.request_id = $2 AND r.group_id = a.group_id
+		  )
+	`, plan.TargetDatabaseID, plan.RequestID).Scan(&unapprovedCount)
+	if err != nil {
+		return approvalError(err)
+	}
+	if unapprovedCount > 0 {
+		return contracts.ErrApprovalInvalidated
+	}
+
 	return approvalError(tx.Commit())
 }

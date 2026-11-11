@@ -39,10 +39,11 @@ type HeadStateReader interface {
 // ExecutionEnv bundles the claimed job, pinned target connection, active session
 // advisory lock, and pre-execution target head state passed to a PlanExecutor.
 type ExecutionEnv struct {
-	Claimed    jobs.ClaimedJob
-	Conn       *sql.Conn
-	Lock       *TargetSessionLock
-	HeadBefore contracts.ActiveHeadState
+	Claimed             jobs.ClaimedJob
+	Conn                *sql.Conn
+	Lock                *TargetSessionLock
+	HeadBefore          contracts.ActiveHeadState
+	BoundaryRevalidator contracts.BatchBoundaryRevalidator
 }
 
 // ExecutionResult describes the outcome of executing a claimed migration plan.
@@ -444,12 +445,18 @@ func (w *Worker) ProcessOnce(ctx context.Context, slotWorkerID string) (processe
 		return true, completeErr
 	}
 
+	var boundaryReval contracts.BatchBoundaryRevalidator
+	if br, ok := w.cfg.Revalidator.(contracts.BatchBoundaryRevalidator); ok {
+		boundaryReval = br
+	}
+
 	execCtx, execSpan := telemetry.StartSpan(attemptCtx, "worker.execute")
 	execResult, execErr := w.cfg.Executor.Execute(execCtx, ExecutionEnv{
-		Claimed:    claimed,
-		Conn:       targetLock.Conn(),
-		Lock:       targetLock,
-		HeadBefore: currentHead,
+		Claimed:             claimed,
+		Conn:                targetLock.Conn(),
+		Lock:                targetLock,
+		HeadBefore:          currentHead,
+		BoundaryRevalidator: boundaryReval,
 	})
 	spanErr := execErr
 	if spanErr == nil && (execResult.TransientRetryable || execResult.JobStatus != "" && execResult.JobStatus != contracts.JobStatusSuccess) {
@@ -664,6 +671,7 @@ type PlatformRevalidator struct {
 }
 
 var _ contracts.OperationRevalidator = (*PlatformRevalidator)(nil)
+var _ contracts.BatchBoundaryRevalidator = (*PlatformRevalidator)(nil)
 
 // NewPlatformRevalidator creates a PlatformRevalidator backed by the platform
 // database, authorizer, and execution gate store.
@@ -768,6 +776,28 @@ func (r *PlatformRevalidator) checkPlatformPolicyAndRequest(ctx context.Context,
 		}
 	}
 
+	return nil
+}
+
+// RevalidateAtBatchBoundary verifies live platform policy and approval authorization
+// at committed batch boundaries before initiating subsequent batch chunks.
+func (r *PlatformRevalidator) RevalidateAtBatchBoundary(ctx context.Context, plan contracts.ExecutionPlan) error {
+	if r == nil || r.platformDB == nil {
+		return nil
+	}
+	if err := r.checkPlatformPolicyAndRequest(ctx, plan); err != nil {
+		return err
+	}
+	var currentConnRev int64
+	err := r.platformDB.QueryRowContext(ctx, `SELECT revision FROM database_connections WHERE id = $1`, plan.TargetDatabaseID).Scan(&currentConnRev)
+	if err == nil && currentConnRev != plan.TargetConnectionRevision {
+		return contracts.ErrStaleConnectionRevision
+	}
+	var currentPolicy int64
+	err = r.platformDB.QueryRowContext(ctx, `SELECT version FROM platform_policy_version WHERE id = true`).Scan(&currentPolicy)
+	if err == nil && currentPolicy != plan.PolicyVersion {
+		return contracts.ErrStalePolicyVersion
+	}
 	return nil
 }
 

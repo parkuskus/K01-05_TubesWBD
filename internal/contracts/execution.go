@@ -70,12 +70,16 @@ func (r GateReason) IsValid() bool {
 }
 
 var (
-	ErrStaleApproval         = errors.New("operation approval or policy version is stale")
-	ErrHeadMismatch          = errors.New("target active head does not match expected head")
-	ErrIrreversibleMigration = errors.New("migration is irreversible and cannot be rolled back")
-	ErrExecutionGateBlocked  = errors.New("target database is blocked by an unresolved execution gate")
-	ErrIdempotencyConflict   = errors.New("idempotency key already used with different payload")
-	ErrInvalidExecutionPlan  = errors.New("invalid execution plan")
+	ErrStaleApproval           = errors.New("operation approval or policy version is stale")
+	ErrStalePolicyVersion      = errors.New("STALE_POLICY_VERSION: platform policy version has advanced")
+	ErrStaleConnectionRevision = errors.New("STALE_CONNECTION_REVISION: database connection revision has changed")
+	ErrApprovalInvalidated     = errors.New("APPROVAL_INVALIDATED: approver leader status or group grant was revoked")
+	ErrStaleGroupLeader        = errors.New("STALE_GROUP_LEADER: approver leader assignment was changed")
+	ErrHeadMismatch            = errors.New("target active head does not match expected head")
+	ErrIrreversibleMigration   = errors.New("migration is irreversible and cannot be rolled back")
+	ErrExecutionGateBlocked    = errors.New("target database is blocked by an unresolved execution gate")
+	ErrIdempotencyConflict     = errors.New("idempotency key already used with different payload")
+	ErrInvalidExecutionPlan    = errors.New("invalid execution plan")
 )
 
 // BatchConfig defines the structured batch execution scope and keyset parameters.
@@ -242,6 +246,51 @@ type ActiveHeadState struct {
 // remain valid right before SQL execution.
 type OperationRevalidator interface {
 	Revalidate(ctx context.Context, plan ExecutionPlan, currentHead ActiveHeadState) error
+}
+
+// BatchBoundaryRevalidator is called before beginning subsequent chunks of a batch
+// migration (nextBatchNo > 1 on forward/resume, or after the first compensated chunk
+// on rollback/compensate) to verify that platform policy, database connection revision,
+// and group grants/leaders remain valid while execution is in flight.
+type BatchBoundaryRevalidator interface {
+	RevalidateAtBatchBoundary(ctx context.Context, plan ExecutionPlan) error
+}
+
+// BatchBoundaryRevalidatorFunc adapts a function to the BatchBoundaryRevalidator interface.
+type BatchBoundaryRevalidatorFunc func(ctx context.Context, plan ExecutionPlan) error
+
+func (fn BatchBoundaryRevalidatorFunc) RevalidateAtBatchBoundary(ctx context.Context, plan ExecutionPlan) error {
+	return fn(ctx, plan)
+}
+
+// ClassifyBoundaryRevalidationError maps an error encountered at a batch boundary
+// to a deterministic error code string.
+func ClassifyBoundaryRevalidationError(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, ErrStalePolicyVersion):
+		return "STALE_POLICY_VERSION"
+	case errors.Is(err, ErrStaleConnectionRevision):
+		return "STALE_CONNECTION_REVISION"
+	case errors.Is(err, ErrStaleGroupLeader):
+		return "STALE_GROUP_LEADER"
+	case errors.Is(err, ErrApprovalInvalidated):
+		return "APPROVAL_INVALIDATED"
+	case errors.Is(err, ErrStaleApproval):
+		return "STALE_APPROVAL"
+	case strings.Contains(err.Error(), "STALE_POLICY_VERSION"):
+		return "STALE_POLICY_VERSION"
+	case strings.Contains(err.Error(), "STALE_CONNECTION_REVISION"):
+		return "STALE_CONNECTION_REVISION"
+	case strings.Contains(err.Error(), "STALE_GROUP_LEADER"):
+		return "STALE_GROUP_LEADER"
+	case strings.Contains(err.Error(), "APPROVAL_INVALIDATED"):
+		return "APPROVAL_INVALIDATED"
+	default:
+		return "STALE_POLICY_VERSION"
+	}
 }
 
 // CommitHistoryEvent represents a single append-only committed migration event
