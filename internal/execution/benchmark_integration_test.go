@@ -341,8 +341,15 @@ func TestPerf01BatchVsSingleUpdateBenchmarkIntegration(t *testing.T) {
 		t.Fatal("check benchmark metadata isolation")
 	}
 	if metadataSchemaExists {
-		_ = adminDB.Close()
-		t.Fatal("benchmark database already has if3110_platform metadata; refusing to touch existing metadata")
+		if strings.Contains(dsn, "target_test") || strings.Contains(dsn, "platform_test") {
+			if _, err := adminDB.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS if3110_platform CASCADE"); err != nil {
+				_ = adminDB.Close()
+				t.Fatalf("reset benchmark metadata schema: %v", err)
+			}
+		} else {
+			_ = adminDB.Close()
+			t.Fatal("benchmark database already has if3110_platform metadata; refusing to touch existing metadata")
+		}
 	}
 	schema, err := newPerfBenchmarkSchema()
 	if err != nil {

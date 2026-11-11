@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ func TestPostgresViewOnlyHistoryIsReadOnly(t *testing.T) {
 	db := stdlib.OpenDB(*config)
 	t.Cleanup(func() { _ = db.Close() })
 	ctx := context.Background()
+	cleanTestHistorySchemaIfDedicated(t, db, dsn)
 	var schema sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT to_regnamespace('if3110_platform')::text`).Scan(&schema); err != nil {
 		t.Fatal(err)
@@ -102,6 +104,7 @@ func TestPostgresStaleDraftFailureCannotOverwriteApplied(t *testing.T) {
 	db := stdlib.OpenDB(*config)
 	t.Cleanup(func() { _ = db.Close() })
 	ctx := context.Background()
+	cleanTestHistorySchemaIfDedicated(t, db, dsn)
 	var schema sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT to_regnamespace('if3110_platform')::text`).Scan(&schema); err != nil {
 		t.Fatal(err)
@@ -191,6 +194,7 @@ func TestPostgresMigrationExecutionRequiresAppliedPredecessors(t *testing.T) {
 	db := stdlib.OpenDB(*config)
 	t.Cleanup(func() { _ = db.Close() })
 	ctx := context.Background()
+	cleanTestHistorySchemaIfDedicated(t, db, dsn)
 	var schema sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT to_regnamespace('if3110_platform')::text`).Scan(&schema); err != nil {
 		t.Fatal(err)
@@ -262,6 +266,7 @@ func TestMigrationFixtureRefusesExistingHistory(t *testing.T) {
 	db := stdlib.OpenDB(*config)
 	t.Cleanup(func() { _ = db.Close() })
 	ctx := context.Background()
+	cleanTestHistorySchemaIfDedicated(t, db, dsn)
 	var exists bool
 	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname='if3110_platform')`).Scan(&exists); err != nil {
 		t.Fatal(err)
@@ -283,5 +288,12 @@ func TestMigrationFixtureRefusesExistingHistory(t *testing.T) {
 	var table sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT to_regclass('if3110_platform.keep_me')::text`).Scan(&table); err != nil || !table.Valid {
 		t.Fatalf("fixture check removed an existing table: %v", err)
+	}
+}
+
+func cleanTestHistorySchemaIfDedicated(t *testing.T, db *sql.DB, dsn string) {
+	t.Helper()
+	if strings.Contains(dsn, "target_test") || strings.Contains(dsn, "platform_test") {
+		_, _ = db.ExecContext(context.Background(), `DROP SCHEMA IF EXISTS if3110_platform CASCADE`)
 	}
 }

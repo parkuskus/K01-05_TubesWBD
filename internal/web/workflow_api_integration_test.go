@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -33,7 +34,14 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	if initialized {
-		t.Skip("use a fresh disposable target without if3110_platform metadata")
+		targetDSN := os.Getenv("TARGET_TEST_DATABASE_URL")
+		if strings.Contains(targetDSN, "target_test") || strings.Contains(targetDSN, "platform_test") {
+			if _, err := target.ExecContext(ctx, `DROP SCHEMA IF EXISTS if3110_platform CASCADE`); err != nil {
+				t.Fatalf("could not clean existing if3110_platform in test target: %v", err)
+			}
+		} else {
+			t.Skip("use a fresh disposable target without if3110_platform metadata")
+		}
 	}
 	t.Cleanup(func() { _, _ = target.ExecContext(ctx, `DROP SCHEMA IF EXISTS if3110_platform CASCADE`) })
 	if err := migrations.Apply(ctx, db); err != nil {

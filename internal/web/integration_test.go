@@ -140,7 +140,14 @@ func TestPostgresEndToEndWebFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	if existingHistory {
-		t.Skip("target database already contains if3110_platform schema; refusing to modify it")
+		targetDSN := os.Getenv("TARGET_TEST_DATABASE_URL")
+		if strings.Contains(targetDSN, "target_test") || strings.Contains(targetDSN, "platform_test") {
+			if _, err := targetDB.ExecContext(ctx, `DROP SCHEMA IF EXISTS if3110_platform CASCADE`); err != nil {
+				t.Fatalf("could not clean existing if3110_platform in test target: %v", err)
+			}
+		} else {
+			t.Skip("target database already contains if3110_platform schema; refusing to modify it")
+		}
 	}
 	targetSchemaCreated := false
 	t.Cleanup(func() {
