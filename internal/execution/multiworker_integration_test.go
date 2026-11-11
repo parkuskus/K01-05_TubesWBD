@@ -444,7 +444,7 @@ func TestPostgresMultiWorkerAdvisoryLockContentionWithAliases(t *testing.T) {
 		t.Fatalf("job 1 status = %s, want SUCCESS", job1Status)
 	}
 
-	_, _ = platformDB.ExecContext(ctx, "UPDATE jobs SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", job2ID)
+	_, _ = platformDB.ExecContext(ctx, "UPDATE jobs SET available_at = NOW() - INTERVAL '1 second', lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", job2ID)
 
 	processed2After, err2After := w2.ProcessOnce(ctx, "worker-real-2")
 	if err2After != nil || !processed2After {

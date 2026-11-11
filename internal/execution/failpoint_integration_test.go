@@ -273,6 +273,7 @@ func TestPostgresLostCommitAcknowledgementReconciliationEndToEnd(t *testing.T) {
 		    last_error_message = 'worker died before acknowledging commit',
 		    lease_owner = '',
 		    lease_token = '',
+		    available_at = NOW() - INTERVAL '1 second',
 		    lease_expires_at = NOW() - INTERVAL '1 second'
 		WHERE id = $1
 	`, pubJob.ID)
