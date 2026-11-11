@@ -20,7 +20,10 @@ profile.cov
 *.md
 !/README.md
 extra/
-docs/
+docs/*
+!/docs/milestone-2/
+docs/milestone-2/*
+!/docs/milestone-2/worker-and-benchmark-evidence.md
 
 # Dependency directories (remove the comment below to include it)
 # vendor/
