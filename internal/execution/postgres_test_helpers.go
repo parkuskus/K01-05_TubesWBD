@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
@@ -130,7 +131,7 @@ func seedApprovedPlatformExecutionPlan(
 	if err := platformDB.QueryRowContext(ctx, `INSERT INTO users(username,password_hash,is_platform_admin) VALUES($1,'hash',true) RETURNING id`, "user-"+idStr).Scan(&actorID); err != nil {
 		t.Fatalf("seed user: %v", err)
 	}
-	if err := platformDB.QueryRowContext(ctx, `INSERT INTO database_connections(name,host,port,database_name,username,ssl_mode,password_ciphertext) VALUES($1,'localhost',5432,'target','test','disable',$2) RETURNING id`, string(databaseID), make([]byte, 29)).Scan(&dbConnID); err != nil {
+	if err := platformDB.QueryRowContext(ctx, `INSERT INTO database_connections(name,host,port,database_name,username,ssl_mode,password_ciphertext) VALUES($1,'localhost',5432,'target','test','disable',$2) RETURNING id`, string(databaseID)+"-"+idStr, make([]byte, 29)).Scan(&dbConnID); err != nil {
 		t.Fatalf("seed connection: %v", err)
 	}
 	if err := platformDB.QueryRowContext(ctx, `INSERT INTO groups(name) VALUES($1) RETURNING id`, "grp-"+idStr).Scan(&groupID); err != nil {
@@ -147,15 +148,39 @@ func seedApprovedPlatformExecutionPlan(
 	}
 
 	modeStr := "NORMAL"
+	batchPlanJSON := "{}"
 	if mode == contracts.ModeBatch {
 		modeStr = "BATCH"
+		rawBatchPlan, err := json.Marshal(map[string]any{
+			"table_schema":       batchCfg.TableSchema,
+			"table_name":         batchCfg.TableName,
+			"primary_key_column": batchCfg.PrimaryKeyColumn,
+			"scope_where":        batchCfg.ScopeWhere,
+			"batch_size":         batchCfg.BatchSize,
+		})
+		if err != nil {
+			t.Fatalf("marshal batch plan: %v", err)
+		}
+		batchPlanJSON = string(rawBatchPlan)
 	}
 
-	if err := platformDB.QueryRowContext(ctx, `INSERT INTO migration_definitions(database_id,connection_revision,version,title,state,created_by) VALUES($1,1,$2,$3,'IN_REVIEW',$4) RETURNING id`, dbConnID, version, "title-"+idStr, actorID).Scan(&migDefID); err != nil {
+	tx, err := platformDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin seed migration tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := tx.QueryRowContext(ctx, `INSERT INTO migration_definitions(database_id,connection_revision,version,title,state,created_by) VALUES($1,1,$2,$3,'DRAFT',$4) RETURNING id`, dbConnID, version, "title-"+idStr, actorID).Scan(&migDefID); err != nil {
 		t.Fatalf("seed definition: %v", err)
 	}
-	if _, err := platformDB.ExecContext(ctx, `INSERT INTO migration_revisions(migration_id,revision,up_sql,down_sql,irreversible,reason,mode,batch_plan,checksum) VALUES($1,1,$2,$3,false,'',$4,'{}',repeat('a',64))`, migDefID, upSQL, downSQL, modeStr); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO migration_revisions(migration_id,revision,up_sql,down_sql,irreversible,reason,mode,batch_plan,checksum) VALUES($1,1,$2,$3,false,'',$4,$5::jsonb,repeat('a',64))`, migDefID, upSQL, downSQL, modeStr, batchPlanJSON); err != nil {
 		t.Fatalf("seed revision: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE migration_definitions SET state='IN_REVIEW' WHERE id=$1`, migDefID); err != nil {
+		t.Fatalf("seed definition state: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit seed migration tx: %v", err)
 	}
 
 	var requestID int64
@@ -174,12 +199,12 @@ func seedApprovedPlatformExecutionPlan(
 		RequestID:                contracts.OperationRequestID(fmt.Sprintf("%d", requestID)),
 		ExecutionID:              contracts.ExecutionID("exec-" + idStr),
 		MigrationID:              contracts.MigrationID(fmt.Sprintf("%d", migDefID)),
-		RevisionID:               contracts.RevisionID(fmt.Sprintf("%d-1", migDefID)),
+		RevisionID:               contracts.RevisionID(fmt.Sprintf("%d:1", migDefID)),
 		Version:                  version,
 		Direction:                direction,
 		Mode:                     mode,
 		ActorID:                  contracts.UserID(fmt.Sprintf("%d", actorID)),
-		TargetDatabaseID:         databaseID,
+		TargetDatabaseID:         contracts.DatabaseID(fmt.Sprintf("%d", dbConnID)),
 		TargetConnectionRevision: 1,
 		ExpectedActiveHead:       contracts.ExecutionID(expectedHead),
 		PolicyVersion:            policyVersion,

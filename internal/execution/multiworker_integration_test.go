@@ -339,30 +339,31 @@ func TestPostgresMultiWorkerAdvisoryLockContentionWithAliases(t *testing.T) {
 	tbl1 := fmt.Sprintf("mw_lock_tbl1_%d", time.Now().UnixNano()%100000)
 	tbl2 := fmt.Sprintf("mw_lock_tbl2_%d", time.Now().UnixNano()%100000)
 
+	baseAvail := time.Now().UTC().Add(-2 * time.Second)
 	plan1 := seedApprovedPlatformExecutionPlan(
 		t, ctx, platformDB, "alias-1", 1, contracts.ModeNormal, contracts.DirectionApply,
 		fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY);", tbl1),
 		fmt.Sprintf("DROP TABLE %s;", tbl1),
 		"", contracts.BatchConfig{},
 	)
+	if _, err := jobStore.Publish(ctx, jobs.PublishInput{Plan: plan1, IdempotencyKey: "idem-mw-1", AvailableAt: baseAvail}); err != nil {
+		t.Fatalf("publish job 1: %v", err)
+	}
+
 	plan2 := seedApprovedPlatformExecutionPlan(
 		t, ctx, platformDB, "alias-2", 2, contracts.ModeNormal, contracts.DirectionApply,
 		fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY);", tbl2),
 		fmt.Sprintf("DROP TABLE %s;", tbl2),
 		string(plan1.ExecutionID), contracts.BatchConfig{},
 	)
+	if _, err := jobStore.Publish(ctx, jobs.PublishInput{Plan: plan2, IdempotencyKey: "idem-mw-2", AvailableAt: baseAvail.Add(500 * time.Millisecond)}); err != nil {
+		t.Fatalf("publish job 2: %v", err)
+	}
 
 	t.Cleanup(func() {
 		_, _ = targetDB.ExecContext(context.Background(), fmt.Sprintf("DROP TABLE IF EXISTS %s, %s CASCADE;", tbl1, tbl2))
 		_, _ = targetDB.ExecContext(context.Background(), "DROP SCHEMA IF EXISTS if3110_platform CASCADE")
 	})
-
-	if _, err := jobStore.Publish(ctx, jobs.PublishInput{Plan: plan1, IdempotencyKey: "idem-mw-1"}); err != nil {
-		t.Fatalf("publish job 1: %v", err)
-	}
-	if _, err := jobStore.Publish(ctx, jobs.PublishInput{Plan: plan2, IdempotencyKey: "idem-mw-2"}); err != nil {
-		t.Fatalf("publish job 2: %v", err)
-	}
 
 	worker1Active := make(chan struct{})
 	worker1Resume := make(chan struct{})
@@ -444,7 +445,9 @@ func TestPostgresMultiWorkerAdvisoryLockContentionWithAliases(t *testing.T) {
 		t.Fatalf("job 1 status = %s, want SUCCESS", job1Status)
 	}
 
-	_, _ = platformDB.ExecContext(ctx, "UPDATE jobs SET available_at = NOW() - INTERVAL '1 second', lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", job2ID)
+	if _, err := platformDB.ExecContext(ctx, "UPDATE jobs SET available_at = NOW() - INTERVAL '1 minute' WHERE id = $1", job2ID); err != nil {
+		t.Fatalf("fast-forward retry available_at: %v", err)
+	}
 
 	processed2After, err2After := w2.ProcessOnce(ctx, "worker-real-2")
 	if err2After != nil || !processed2After {
@@ -460,6 +463,10 @@ func TestPostgresMultiWorkerAdvisoryLockContentionWithAliases(t *testing.T) {
 	}
 
 	var count1, count2 int
-	_ = targetDB.QueryRowContext(ctx, fmt.Sprintf("SELECT count(*) FROM %s", tbl1)).Scan(&count1)
-	_ = targetDB.QueryRowContext(ctx, fmt.Sprintf("SELECT count(*) FROM %s", tbl2)).Scan(&count2)
+	if err := targetDB.QueryRowContext(ctx, fmt.Sprintf("SELECT count(*) FROM %s", tbl1)).Scan(&count1); err != nil {
+		t.Fatalf("query tbl1: %v", err)
+	}
+	if err := targetDB.QueryRowContext(ctx, fmt.Sprintf("SELECT count(*) FROM %s", tbl2)).Scan(&count2); err != nil {
+		t.Fatalf("query tbl2: %v", err)
+	}
 }
