@@ -90,10 +90,13 @@ func (s *memoryStore) update(ctx context.Context, id databaseID, in ConnectionIn
 		return Connection{}, err
 	}
 	physicalChanged := r.Host != in.Host || r.Port != in.Port || r.Database != in.Database
+	credentialChanged := r.Username != in.Username || r.SSLMode != in.SSLMode || ciphertext != nil
 	if physicalChanged {
 		if s.hasActiveOps != nil && s.hasActiveOps(id) {
 			return Connection{}, ErrConflict
 		}
+		r.revision++
+	} else if credentialChanged {
 		r.revision++
 	}
 	r.Connection = metadata(in, id)
@@ -290,7 +293,7 @@ func TestUpdateSameTargetPreservesRevision(t *testing.T) {
 		t.Fatalf("initial revision = %d, want 1", store.rows[c.ID].revision)
 	}
 
-	// Rename should NOT increment revision.
+	// Rename (display metadata) should NOT increment revision.
 	in.Name = "Renamed Display"
 	in.Password = nil
 	if _, err := m.Update(ctx, "admin", c.ID, in); err != nil {
@@ -300,15 +303,15 @@ func TestUpdateSameTargetPreservesRevision(t *testing.T) {
 		t.Fatalf("revision after rename = %d, want 1", store.rows[c.ID].revision)
 	}
 
-	// Credential rotation on the same physical target should NOT increment revision.
+	// Credential rotation updates pool revision.
 	in.Password = stringPointer("new-secret-password")
 	in.Username = "rotated_user"
 	in.SSLMode = "require"
 	if _, err := m.Update(ctx, "admin", c.ID, in); err != nil {
 		t.Fatal(err)
 	}
-	if store.rows[c.ID].revision != 1 {
-		t.Fatalf("revision after credential rotation = %d, want 1", store.rows[c.ID].revision)
+	if store.rows[c.ID].revision != 2 {
+		t.Fatalf("revision after credential rotation = %d, want 2", store.rows[c.ID].revision)
 	}
 }
 

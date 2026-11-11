@@ -75,17 +75,18 @@ func (s *postgresStore) update(ctx context.Context, id contracts.DatabaseID, in 
 	}
 	defer tx.Rollback()
 
-	var oldHost, oldDatabase string
+	var oldHost, oldDatabase, oldUsername, oldSSLMode string
 	var oldPort int
 	var oldRevision int64
-	err = tx.QueryRowContext(ctx, `SELECT host, port, database_name, revision FROM database_connections WHERE id=$1 FOR UPDATE`, id).Scan(
-		&oldHost, &oldPort, &oldDatabase, &oldRevision,
+	err = tx.QueryRowContext(ctx, `SELECT host, port, database_name, username, ssl_mode, revision FROM database_connections WHERE id=$1 FOR UPDATE`, id).Scan(
+		&oldHost, &oldPort, &oldDatabase, &oldUsername, &oldSSLMode, &oldRevision,
 	)
 	if err != nil {
 		return Connection{}, err
 	}
 
 	physicalChanged := oldHost != in.Host || oldPort != in.Port || oldDatabase != in.Database
+	credentialChanged := oldUsername != in.Username || oldSSLMode != in.SSLMode || ciphertext != nil
 	targetRevision := oldRevision
 
 	if physicalChanged {
@@ -147,6 +148,8 @@ func (s *postgresStore) update(ctx context.Context, id contracts.DatabaseID, in 
 			return Connection{}, ErrConflict
 		}
 
+		targetRevision = oldRevision + 1
+	} else if credentialChanged {
 		targetRevision = oldRevision + 1
 	}
 

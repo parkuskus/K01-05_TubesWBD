@@ -327,14 +327,15 @@ func TestAcquireExecutorConnPinsIsolatedConnectionAndTracksRevision(t *testing.T
 		return sql.OpenDB(probe), nil
 	}
 
+	origPassword := *in.Password
 	var (
 		execProbes      []*poolProbe
 		observedTimeout time.Duration
 	)
 	m.SetExecutorTimeout(15 * time.Minute)
 	m.setExecutorOpener(func(_ Connection, password string, timeout time.Duration) (*sql.DB, error) {
-		if password != *in.Password {
-			t.Errorf("executor opener password = %q, want %q", password, *in.Password)
+		if password != origPassword {
+			t.Errorf("executor opener password = %q, want %q", password, origPassword)
 		}
 		observedTimeout = timeout
 		probe := &poolProbe{}
@@ -366,6 +367,7 @@ func TestAcquireExecutorConnPinsIsolatedConnectionAndTracksRevision(t *testing.T
 
 	// Updating metadata only keeps revision stable.
 	in.Name = "Updated Target"
+	in.Password = nil
 	if _, err := m.Update(ctx, "admin", c.ID, in); err != nil {
 		t.Fatal(err)
 	}

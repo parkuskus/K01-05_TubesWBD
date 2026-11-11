@@ -129,8 +129,8 @@ func TestPostgresConnectionCRUD(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err = m.store.get(ctx, c.ID)
-	if err != nil || r.revision != 1 {
-		t.Fatalf("credential rotation modified revision: rev=%d", r.revision)
+	if err != nil || r.revision != 2 {
+		t.Fatalf("credential rotation must increment revision: rev=%d", r.revision)
 	}
 	password, err = m.credentials.open(r.ciphertext)
 	if err != nil || password != *in.Password {
@@ -155,8 +155,8 @@ func TestPostgresConnectionCRUD(t *testing.T) {
 		t.Fatalf("physical change after gate cleared = %v", err)
 	}
 	r, err = m.store.get(ctx, c.ID)
-	if err != nil || r.revision != 2 || r.Host != "different-host-target" {
-		t.Fatalf("physical change must increment revision to 2: rev=%d host=%q", r.revision, r.Host)
+	if err != nil || r.revision != 3 || r.Host != "different-host-target" {
+		t.Fatalf("physical change must increment revision to 3: rev=%d host=%q", r.revision, r.Host)
 	}
 	wrongKey, err := NewManager(db, fakeAuthorizer{}, bytes.Repeat([]byte{2}, 32))
 	if err != nil {
