@@ -146,7 +146,14 @@ func (h *historyHandler) serve(w http.ResponseWriter, r *http.Request) {
 
 func hasUnexpectedQuery(query url.Values, allowed ...string) bool {
 	for key := range query {
-		if key != allowed[0] && key != allowed[1] {
+		found := false
+		for _, a := range allowed {
+			if key == a {
+				found = true
+				break
+			}
+		}
+		if !found {
 			return true
 		}
 	}

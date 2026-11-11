@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"if3110.local/db-platform/internal/contracts"
 )
@@ -30,6 +31,7 @@ type TargetEvidenceReader struct {
 }
 
 var _ contracts.CommitEvidenceReader = (*TargetEvidenceReader)(nil)
+var _ contracts.CommitHistoryPageReader = (*TargetEvidenceReader)(nil)
 
 // NewTargetEvidenceReader creates a TargetEvidenceReader backed by dbProvider.
 func NewTargetEvidenceReader(dbProvider contracts.DatabaseProvider) *TargetEvidenceReader {
@@ -73,6 +75,47 @@ func (r *TargetEvidenceReader) ListCommitHistory(ctx context.Context, databaseID
 		return nil, err
 	}
 	return ReadCommitHistory(ctx, pool)
+}
+
+// ListCommitHistoryPage reads a bounded, ordered page of commit history using the timeline index.
+func (r *TargetEvidenceReader) ListCommitHistoryPage(
+	ctx context.Context,
+	databaseID contracts.DatabaseID,
+	afterTime time.Time,
+	afterRecordID string,
+	limit int,
+	hideRollback bool,
+) ([]contracts.CommitHistoryEvent, error) {
+	if r == nil || r.dbProvider == nil {
+		return nil, ErrNilDatabaseProvider
+	}
+	if strings.TrimSpace(string(databaseID)) == "" {
+		return nil, ErrEmptyDatabaseID
+	}
+	pool, err := r.dbProvider.Pool(ctx, databaseID)
+	if err != nil {
+		return nil, err
+	}
+	return ReadCommitHistoryPage(ctx, pool, afterTime, afterRecordID, limit, hideRollback)
+}
+
+// RollbackOrigins looks up eligible rollback origins for nextVersion using the rollback version index.
+func (r *TargetEvidenceReader) RollbackOrigins(
+	ctx context.Context,
+	databaseID contracts.DatabaseID,
+	nextVersion int64,
+) (map[string]contracts.ExecutionID, error) {
+	if r == nil || r.dbProvider == nil {
+		return nil, ErrNilDatabaseProvider
+	}
+	if strings.TrimSpace(string(databaseID)) == "" {
+		return nil, ErrEmptyDatabaseID
+	}
+	pool, err := r.dbProvider.Pool(ctx, databaseID)
+	if err != nil {
+		return nil, err
+	}
+	return ReadRollbackOrigins(ctx, pool, nextVersion)
 }
 
 // BatchProgress reads the durable batch checkpoint state for executionID on the

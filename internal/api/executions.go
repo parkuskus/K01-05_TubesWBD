@@ -22,6 +22,10 @@ type ExecutionJobs interface {
 	ListDatabaseJobsPage(context.Context, contracts.DatabaseID, time.Time, contracts.JobID, int) ([]contracts.JobSummary, error)
 }
 
+type FilteredDatabaseJobsReader interface {
+	ListDatabaseJobsPageFiltered(context.Context, contracts.DatabaseID, contracts.JobStatus, time.Time, contracts.JobID, int) ([]contracts.JobSummary, error)
+}
+
 type ExecutionEvidence interface {
 	contracts.CommitHistoryPageReader
 	ActiveHead(context.Context, contracts.DatabaseID) (contracts.ActiveHeadState, error)
@@ -163,10 +167,35 @@ func (h *executionHandler) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if parts[2] == "jobs" {
 		query, err := url.ParseQuery(r.URL.RawQuery)
-		if err != nil || len(query) > 1 || len(query["cursor"]) > 1 || len(query) == 1 && (len(query["cursor"]) != 1 || query.Get("cursor") == "") {
+		if err != nil || hasUnexpectedQuery(query, "cursor", "limit", "status") {
 			WriteError(w, 400, "INVALID_REQUEST", "Parameter query tidak didukung.")
 			return
 		}
+		if len(query["cursor"]) > 1 || len(query["limit"]) > 1 || len(query["status"]) > 1 {
+			WriteError(w, 400, "INVALID_REQUEST", "Parameter query tidak didukung.")
+			return
+		}
+		if len(query["cursor"]) == 1 && query.Get("cursor") == "" {
+			WriteError(w, 400, "INVALID_REQUEST", "Cursor job tidak valid.")
+			return
+		}
+
+		limit := 25
+		if limitStr := query.Get("limit"); limitStr != "" {
+			parsedLimit, err := strconv.Atoi(limitStr)
+			if err != nil || parsedLimit < 1 || parsedLimit > 100 {
+				WriteError(w, 400, "INVALID_REQUEST", "Parameter limit harus antara 1 dan 100.")
+				return
+			}
+			limit = parsedLimit
+		}
+
+		statusFilter := contracts.JobStatus(query.Get("status"))
+		if statusFilter != "" && !statusFilter.IsValid() {
+			WriteError(w, 400, "INVALID_REQUEST", "Parameter status tidak valid.")
+			return
+		}
+
 		var cursor jobPageCursor
 		if token := query.Get("cursor"); token != "" {
 			data, err := base64.RawURLEncoding.DecodeString(token)
@@ -175,7 +204,22 @@ func (h *executionHandler) serve(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		items, err := h.jobs.ListDatabaseJobsPage(r.Context(), id, cursor.CreatedAt, cursor.JobID, historyPageSize+1)
+
+		var items []contracts.JobSummary
+		if filteredReader, ok := h.jobs.(FilteredDatabaseJobsReader); ok && statusFilter != "" {
+			items, err = filteredReader.ListDatabaseJobsPageFiltered(r.Context(), id, statusFilter, cursor.CreatedAt, cursor.JobID, limit+1)
+		} else {
+			items, err = h.jobs.ListDatabaseJobsPage(r.Context(), id, cursor.CreatedAt, cursor.JobID, limit+1)
+			if err == nil && statusFilter != "" {
+				filtered := make([]contracts.JobSummary, 0, len(items))
+				for _, it := range items {
+					if it.Status == statusFilter {
+						filtered = append(filtered, it)
+					}
+				}
+				items = filtered
+			}
+		}
 		if err != nil {
 			h.fail(w, err)
 			return
@@ -184,8 +228,8 @@ func (h *executionHandler) serve(w http.ResponseWriter, r *http.Request) {
 			items = []contracts.JobSummary{}
 		}
 		var next *string
-		if len(items) > historyPageSize {
-			items = items[:historyPageSize]
+		if len(items) > limit {
+			items = items[:limit]
 			last := items[len(items)-1]
 			data, _ := json.Marshal(jobPageCursor{last.CreatedAt, last.JobID})
 			token := base64.RawURLEncoding.EncodeToString(data)
@@ -214,9 +258,18 @@ func (h *executionHandler) canEdit(ctx context.Context, actor contracts.UserID, 
 
 func (h *executionHandler) history(w http.ResponseWriter, r *http.Request, id contracts.DatabaseID) {
 	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil || hasUnexpectedQuery(query, "cursor", "hide_rollback") || len(query["cursor"]) > 1 || len(query["hide_rollback"]) > 1 || len(query["cursor"]) == 1 && query.Get("cursor") == "" {
+	if err != nil || hasUnexpectedQuery(query, "cursor", "hide_rollback", "limit") || len(query["cursor"]) > 1 || len(query["hide_rollback"]) > 1 || len(query["limit"]) > 1 || len(query["cursor"]) == 1 && query.Get("cursor") == "" {
 		WriteError(w, 400, "INVALID_REQUEST", "Parameter history tidak valid.")
 		return
+	}
+	limit := 50
+	if limitStr := query.Get("limit"); limitStr != "" {
+		parsedLimit, err := strconv.Atoi(limitStr)
+		if err != nil || parsedLimit < 1 || parsedLimit > 100 {
+			WriteError(w, 400, "INVALID_REQUEST", "Parameter history tidak valid.")
+			return
+		}
+		limit = parsedLimit
 	}
 	hide, err := parseHideRollback(query.Get("hide_rollback"))
 	if err != nil {
@@ -241,14 +294,14 @@ func (h *executionHandler) history(w http.ResponseWriter, r *http.Request, id co
 		h.fail(w, err)
 		return
 	}
-	events, err := h.evidence.ListCommitHistoryPage(r.Context(), id, cursor.EventTime, cursor.RecordID, historyPageSize+1, hide)
+	events, err := h.evidence.ListCommitHistoryPage(r.Context(), id, cursor.EventTime, cursor.RecordID, limit+1, hide)
 	if err != nil {
 		h.fail(w, err)
 		return
 	}
 	var next *string
-	if len(events) > historyPageSize {
-		events = events[:historyPageSize]
+	if len(events) > limit {
+		events = events[:limit]
 		last := events[len(events)-1]
 		data, _ := json.Marshal(historyCursor{last.CommittedAt, "commit:" + strconv.FormatInt(last.ID, 10)})
 		token := base64.RawURLEncoding.EncodeToString(data)
