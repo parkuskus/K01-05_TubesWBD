@@ -36,7 +36,7 @@ psql_admin -d postgres <<-EOSQL
 		END IF;
 	END
 	\$\$;
-	ALTER ROLE ${APP_ROLE} SET createrole_self_grant = 'set, inherit, admin';
+	ALTER ROLE ${APP_ROLE} SET createrole_self_grant = 'set, inherit';
 EOSQL
 
 for db in platform_test target_test target_test_a target_test_b; do
