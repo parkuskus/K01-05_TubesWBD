@@ -37,10 +37,11 @@ func (fakeAuthorizer) RequireDatabaseAccess(context.Context, contracts.UserID, c
 }
 
 type memoryStore struct {
-	rows  map[databaseID]connectionRecord
-	next  int
-	calls int
-	err   error
+	rows         map[databaseID]connectionRecord
+	next         int
+	calls        int
+	err          error
+	hasActiveOps func(databaseID) bool
 }
 
 func (s *memoryStore) check(ctx context.Context) error {
@@ -88,11 +89,20 @@ func (s *memoryStore) update(ctx context.Context, id databaseID, in ConnectionIn
 	if err != nil {
 		return Connection{}, err
 	}
+	physicalChanged := r.Host != in.Host || r.Port != in.Port || r.Database != in.Database
+	credentialChanged := r.Username != in.Username || r.SSLMode != in.SSLMode || ciphertext != nil
+	if physicalChanged {
+		if s.hasActiveOps != nil && s.hasActiveOps(id) {
+			return Connection{}, ErrConflict
+		}
+		r.revision++
+	} else if credentialChanged {
+		r.revision++
+	}
 	r.Connection = metadata(in, id)
 	if ciphertext != nil {
 		r.ciphertext = ciphertext
 	}
-	r.revision++
 	s.rows[id] = r
 	return r.Connection, nil
 }
@@ -268,5 +278,77 @@ func TestManagerRejectsInvalidInputAndClosedState(t *testing.T) {
 	}
 	if _, err := NewManager(nil, fakeAuthorizer{}, make([]byte, 32)); err != ErrInvalidConfig {
 		t.Fatal(err)
+	}
+}
+
+func TestUpdateSameTargetPreservesRevision(t *testing.T) {
+	m, store := testManager(t)
+	ctx := context.Background()
+	in := validInput()
+	c, err := m.Create(ctx, "admin", in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.rows[c.ID].revision != 1 {
+		t.Fatalf("initial revision = %d, want 1", store.rows[c.ID].revision)
+	}
+
+	// Rename (display metadata) should NOT increment revision.
+	in.Name = "Renamed Display"
+	in.Password = nil
+	if _, err := m.Update(ctx, "admin", c.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	if store.rows[c.ID].revision != 1 {
+		t.Fatalf("revision after rename = %d, want 1", store.rows[c.ID].revision)
+	}
+
+	// Credential rotation updates pool revision.
+	in.Password = stringPointer("new-secret-password")
+	in.Username = "rotated_user"
+	in.SSLMode = "require"
+	if _, err := m.Update(ctx, "admin", c.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	if store.rows[c.ID].revision != 2 {
+		t.Fatalf("revision after credential rotation = %d, want 2", store.rows[c.ID].revision)
+	}
+}
+
+func TestUpdatePhysicalTargetGuardedByActiveOperations(t *testing.T) {
+	m, store := testManager(t)
+	ctx := context.Background()
+	in := validInput()
+	c, err := m.Create(ctx, "admin", in)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate active operations / gates on this database connection.
+	activeOps := true
+	store.hasActiveOps = func(id databaseID) bool {
+		return id == c.ID && activeOps
+	}
+
+	// Attempt physical target modification while operations are active -> MUST fail with ErrConflict.
+	in.Host = "new-host.internal"
+	in.Password = nil
+	if _, err := m.Update(ctx, "admin", c.ID, in); !errors.Is(err, ErrConflict) {
+		t.Fatalf("update with active operations err = %v, want ErrConflict", err)
+	}
+	if store.rows[c.ID].revision != 1 {
+		t.Fatalf("revision must remain 1 after failed update, got %d", store.rows[c.ID].revision)
+	}
+
+	// When active operations clear, physical target modification is allowed and increments revision.
+	activeOps = false
+	if _, err := m.Update(ctx, "admin", c.ID, in); err != nil {
+		t.Fatalf("update with cleared operations err = %v", err)
+	}
+	if store.rows[c.ID].revision != 2 {
+		t.Fatalf("revision after physical change = %d, want 2", store.rows[c.ID].revision)
+	}
+	if store.rows[c.ID].Host != "new-host.internal" {
+		t.Fatalf("host = %q, want new-host.internal", store.rows[c.ID].Host)
 	}
 }

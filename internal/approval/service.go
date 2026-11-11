@@ -145,7 +145,11 @@ func (s *Service) SubmitWithOrigin(ctx context.Context, actor contracts.UserID, 
 	}
 	validState := (state == "DRAFT" && (direction == contracts.DirectionApply || (direction == contracts.DirectionForward && hasOrigin))) ||
 		(state == "LOCKED" && direction != contracts.DirectionApply)
-	if !validState || currentRevision != revision || checksum != report.Checksum || definitionConnectionRevision != connectionRevision {
+	isRecovery := direction == contracts.DirectionResume || direction == contracts.DirectionCompensate || (state == "LOCKED" && direction != contracts.DirectionApply)
+	if !validState || currentRevision != revision || checksum != report.Checksum {
+		return Request{}, ErrConflict
+	}
+	if !isRecovery && definitionConnectionRevision != connectionRevision {
 		return Request{}, ErrConflict
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT g.id,g.leader_user_id,a.level FROM group_database_access a JOIN groups g ON g.id=a.group_id WHERE a.database_id=$1 AND a.level IN (1,2) ORDER BY g.id`, dbID)

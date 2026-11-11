@@ -114,27 +114,49 @@ func TestPostgresConnectionCRUD(t *testing.T) {
 			t.Fatal("non-admin operation succeeded")
 		}
 	}
-	// A UI metadata-only edit keeps the password unchanged.
+	// A UI metadata-only edit keeps the password unchanged and preserves revision.
 	in.Password = nil
 	in.Name = "Updated"
 	if _, err := m.Update(ctx, "admin", c.ID, in); err != nil {
 		t.Fatal(err)
 	}
 	r, err := m.store.get(ctx, c.ID)
-	if err != nil || r.revision != 2 || !bytes.Equal(r.ciphertext, ciphertext) {
-		t.Fatal("metadata-only edit changed credentials or missed revision")
+	if err != nil || r.revision != 1 || !bytes.Equal(r.ciphertext, ciphertext) {
+		t.Fatalf("metadata-only edit changed credentials or modified revision: rev=%d", r.revision)
 	}
 	in.Password = stringPointer("replacement'@#$%:/\\")
 	if _, err := m.Update(ctx, "admin", c.ID, in); err != nil {
 		t.Fatal(err)
 	}
 	r, err = m.store.get(ctx, c.ID)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || r.revision != 2 {
+		t.Fatalf("credential rotation must increment revision: rev=%d", r.revision)
 	}
 	password, err = m.credentials.open(r.ciphertext)
 	if err != nil || password != *in.Password {
 		t.Fatal("replacement password not persisted")
+	}
+
+	// Active execution gate blocks physical target changes.
+	if _, err := db.ExecContext(ctx, `INSERT INTO database_execution_gates (database_id, execution_id, job_id, reason)
+		VALUES ($1, 'gate-exec-1', 'gate-job-1', 'PARTIAL')`, string(c.ID)); err != nil {
+		t.Fatal(err)
+	}
+	in.Host = "different-host-target"
+	in.Password = nil
+	if _, err := m.Update(ctx, "admin", c.ID, in); !errors.Is(err, ErrConflict) {
+		t.Fatalf("physical change with active gate = %v, want ErrConflict", err)
+	}
+	// Clear the execution gate; physical target change is now permitted and increments revision.
+	if _, err := db.ExecContext(ctx, `DELETE FROM database_execution_gates WHERE database_id = $1`, string(c.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Update(ctx, "admin", c.ID, in); err != nil {
+		t.Fatalf("physical change after gate cleared = %v", err)
+	}
+	r, err = m.store.get(ctx, c.ID)
+	if err != nil || r.revision != 3 || r.Host != "different-host-target" {
+		t.Fatalf("physical change must increment revision to 3: rev=%d host=%q", r.revision, r.Host)
 	}
 	wrongKey, err := NewManager(db, fakeAuthorizer{}, bytes.Repeat([]byte{2}, 32))
 	if err != nil {

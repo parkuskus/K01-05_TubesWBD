@@ -284,6 +284,62 @@ func TestPostgresResumeReviewBindsOriginAndRevalidationRequiresGate(t *testing.T
 	}
 }
 
+func TestPostgresResumeReviewPermittedAfterConnectionRevisionChangeOrRotation(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.grant(t, f.groups[0], f.users[0], f.users[1], contracts.AccessViewEdit)
+	d := f.createDefinition(t)
+	if err := f.definitions.MarkAttempted(context.Background(), d.ID, d.Revision); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance the live database connection revision to simulate target credential rotation
+	// or prior connection revision update while definition is LOCKED.
+	if _, err := f.db.ExecContext(context.Background(), `UPDATE database_connections SET revision = revision + 1 WHERE id = $1`, f.databaseID); err != nil {
+		t.Fatal(err)
+	}
+
+	// ValidateOperation on LOCKED definition must NOT fail with STALE_CONNECTION_REVISION.
+	report, err := f.definitions.ValidateOperation(context.Background(), f.users[0], f.databaseID, d.ID, d.Revision)
+	if err != nil {
+		t.Fatalf("ValidateOperation error = %v", err)
+	}
+	if !report.Valid {
+		t.Fatalf("ValidateOperation report should be valid for LOCKED definition recovery, got: %+v", report.Errors)
+	}
+
+	// SubmitWithOrigin for RESUME must bind the live connection revision without ErrConflict.
+	request, err := f.service.SubmitWithOrigin(context.Background(), f.users[0], f.databaseID, d.ID, d.Revision, contracts.DirectionResume, "", "exec-partial-2")
+	if err != nil {
+		t.Fatalf("submit resume review with changed connection revision: %v", err)
+	}
+
+	var liveConnRev int64
+	if err := f.db.QueryRowContext(context.Background(), `SELECT revision FROM database_connections WHERE id = $1`, f.databaseID).Scan(&liveConnRev); err != nil {
+		t.Fatal(err)
+	}
+	if request.ConnectionRevision != liveConnRev {
+		t.Fatalf("request ConnectionRevision = %d, want live %d", request.ConnectionRevision, liveConnRev)
+	}
+
+	request, err = f.service.Approve(context.Background(), f.users[1], request.ID, d.Revision, request.Round, f.groups[0], request.Checksum)
+	if err != nil {
+		t.Fatalf("approve resume review: %v", err)
+	}
+
+	head := contracts.ActiveHeadState{UnresolvedExecutionID: "exec-partial-2", UnresolvedReason: contracts.GateReasonPartial}
+	plan, err := f.service.Plan(context.Background(), f.users[0], request.ID, approvalEvidence{head: head}, "exec-resume-2")
+	if err != nil {
+		t.Fatalf("plan resume: %v", err)
+	}
+	if plan.TargetConnectionRevision != liveConnRev {
+		t.Fatalf("plan TargetConnectionRevision = %d, want %d", plan.TargetConnectionRevision, liveConnRev)
+	}
+
+	if err := f.service.Revalidate(context.Background(), plan, head); err != nil {
+		t.Fatalf("revalidate resume with matching live connection revision: %v", err)
+	}
+}
+
 func TestPostgresPlannerSealsApprovedApplyAndRevalidatesLiveSnapshot(t *testing.T) {
 	f := newApprovalFixture(t)
 	f.grant(t, f.groups[0], f.users[0], f.users[1], contracts.AccessViewEdit)
