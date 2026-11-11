@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -556,5 +557,265 @@ func TestClaimAndRetryIntegrationPostgres(t *testing.T) {
 	cB, err := store.ClaimNextDue(ctx, "w-2", 30*time.Second)
 	if err != nil || cB.Job.ID != jobB.ID {
 		t.Fatalf("ClaimNextDue #2 = %+v, %v; want %s", cB, err, jobB.ID)
+	}
+}
+
+// TestClaimConcurrentSameDatabaseSerialized verifies F06 (P2):
+// When multiple workers concurrently call ClaimNextDue for 2 PENDING jobs on the
+// SAME database, exactly ONE worker claims a job to RUNNING, and all other workers
+// receive ErrNoJobAvailable without race conditions.
+func TestClaimConcurrentSameDatabaseSerialized(t *testing.T) {
+	backingDB := &fakeJobsDB{}
+	sqlDB := sql.OpenDB(fakeJobsConnector{db: backingDB})
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	now := time.Date(2026, 11, 4, 18, 0, 0, 0, time.UTC)
+	var seqMu sync.Mutex
+	seq := 0
+	store := NewPostgresJobStore(sqlDB).
+		WithClock(func() time.Time { return now }).
+		WithIDGenerator(func(prefix string) (string, error) {
+			seqMu.Lock()
+			defer seqMu.Unlock()
+			seq++
+			return fmt.Sprintf("%s-%03d", prefix, seq), nil
+		})
+
+	ctx := context.Background()
+
+	// Enqueue 2 jobs on the same database "db-shared".
+	job1, err := store.Publish(ctx, PublishInput{
+		Plan:           planForDatabase("req-c1", "exec-c1", "db-shared"),
+		IdempotencyKey: "idem-c1",
+	})
+	if err != nil {
+		t.Fatalf("Publish job1: %v", err)
+	}
+	now = now.Add(1 * time.Millisecond)
+	job2, err := store.Publish(ctx, PublishInput{
+		Plan:           planForDatabase("req-c2", "exec-c2", "db-shared"),
+		IdempotencyKey: "idem-c2",
+	})
+	if err != nil {
+		t.Fatalf("Publish job2: %v", err)
+	}
+
+	const numWorkers = 10
+	type claimOutcome struct {
+		workerID string
+		claimed  ClaimedJob
+		err      error
+	}
+
+	results := make([]claimOutcome, numWorkers)
+	var startBarrier sync.WaitGroup
+	var doneBarrier sync.WaitGroup
+	startBarrier.Add(1)
+	doneBarrier.Add(numWorkers)
+
+	for i := 0; i < numWorkers; i++ {
+		workerIdx := i
+		go func() {
+			defer doneBarrier.Done()
+			startBarrier.Wait()
+
+			workerName := fmt.Sprintf("worker-%d", workerIdx)
+			claimed, claimErr := store.ClaimNextDue(ctx, workerName, 30*time.Second)
+			results[workerIdx] = claimOutcome{
+				workerID: workerName,
+				claimed:  claimed,
+				err:      claimErr,
+			}
+		}()
+	}
+
+	// Release all workers simultaneously
+	startBarrier.Done()
+	doneBarrier.Wait()
+
+	var (
+		claimedJobs    []ClaimedJob
+		noJobAvailable int
+		unexpectedErrs []error
+	)
+
+	for _, res := range results {
+		if res.err == nil {
+			claimedJobs = append(claimedJobs, res.claimed)
+		} else if errors.Is(res.err, ErrNoJobAvailable) {
+			noJobAvailable++
+		} else {
+			unexpectedErrs = append(unexpectedErrs, res.err)
+		}
+	}
+
+	if len(unexpectedErrs) > 0 {
+		t.Fatalf("unexpected claim errors: %v", unexpectedErrs)
+	}
+	if len(claimedJobs) != 1 {
+		t.Fatalf("expected exactly 1 successful claim, got %d claims", len(claimedJobs))
+	}
+	if noJobAvailable != numWorkers-1 {
+		t.Fatalf("expected %d workers to receive ErrNoJobAvailable, got %d", numWorkers-1, noJobAvailable)
+	}
+
+	winner := claimedJobs[0]
+	if winner.Job.ID != job1.ID {
+		t.Fatalf("expected earliest job1 (%s) to be claimed, got %s", job1.ID, winner.Job.ID)
+	}
+	if winner.Job.Status != contracts.JobStatusRunning {
+		t.Fatalf("expected winner job status RUNNING, got %s", winner.Job.Status)
+	}
+
+	// Verify that job2 remains PENDING in the backing DB and is NOT running.
+	backingDB.mu.Lock()
+	var j2Record fakeJobRecord
+	for _, r := range backingDB.rows {
+		if r.id == string(job2.ID) {
+			j2Record = r
+			break
+		}
+	}
+	backingDB.mu.Unlock()
+
+	if j2Record.status != string(contracts.JobStatusPending) {
+		t.Fatalf("expected job2 to remain PENDING while job1 is RUNNING, got status=%s", j2Record.status)
+	}
+
+	// Complete attempt 1 of job1.
+	_, _, err = store.CompleteAttempt(ctx, CompleteAttemptInput{
+		JobID:         winner.Job.ID,
+		AttemptID:     winner.Attempt.ID,
+		LeaseToken:    winner.Job.LeaseToken,
+		JobStatus:     contracts.JobStatusSuccess,
+		AttemptStatus: contracts.AttemptStatusCommitted,
+		ExecutedSQL:   winner.Job.Plan.UpSQL,
+	})
+	if err != nil {
+		t.Fatalf("CompleteAttempt job1: %v", err)
+	}
+
+	// Now job2 on "db-shared" is unblocked and can be claimed by the next worker.
+	claimed2, err := store.ClaimNextDue(ctx, "worker-next", 30*time.Second)
+	if err != nil {
+		t.Fatalf("ClaimNextDue job2 after job1 completed: %v", err)
+	}
+	if claimed2.Job.ID != job2.ID {
+		t.Fatalf("expected claimed2 to be job2 (%s), got %s", job2.ID, claimed2.Job.ID)
+	}
+}
+
+// TestClaimConcurrentMultipleDatabasesWithoutStarvation verifies:
+// When 2 jobs are queued on db-A and 1 job on db-B, concurrent workers claim
+// exactly 1 job on db-A and 1 job on db-B (total 2 claims), while the second job
+// on db-A remains PENDING.
+func TestClaimConcurrentMultipleDatabasesWithoutStarvation(t *testing.T) {
+	backingDB := &fakeJobsDB{}
+	sqlDB := sql.OpenDB(fakeJobsConnector{db: backingDB})
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	now := time.Date(2026, 11, 4, 19, 0, 0, 0, time.UTC)
+	var seqMu sync.Mutex
+	seq := 0
+	store := NewPostgresJobStore(sqlDB).
+		WithClock(func() time.Time { return now }).
+		WithIDGenerator(func(prefix string) (string, error) {
+			seqMu.Lock()
+			defer seqMu.Unlock()
+			seq++
+			return fmt.Sprintf("%s-%03d", prefix, seq), nil
+		})
+
+	ctx := context.Background()
+
+	// Enqueue 2 jobs on db-A, 1 job on db-B
+	jobA1, err := store.Publish(ctx, PublishInput{
+		Plan:           planForDatabase("req-a1", "exec-a1", "db-A"),
+		IdempotencyKey: "idem-a1",
+	})
+	if err != nil {
+		t.Fatalf("Publish jobA1: %v", err)
+	}
+	now = now.Add(1 * time.Millisecond)
+	_, err = store.Publish(ctx, PublishInput{
+		Plan:           planForDatabase("req-a2", "exec-a2", "db-A"),
+		IdempotencyKey: "idem-a2",
+	})
+	if err != nil {
+		t.Fatalf("Publish jobA2: %v", err)
+	}
+	now = now.Add(1 * time.Millisecond)
+	jobB1, err := store.Publish(ctx, PublishInput{
+		Plan:           planForDatabase("req-b1", "exec-b1", "db-B"),
+		IdempotencyKey: "idem-b1",
+	})
+	if err != nil {
+		t.Fatalf("Publish jobB1: %v", err)
+	}
+
+	const numWorkers = 8
+	type claimOutcome struct {
+		workerID string
+		claimed  ClaimedJob
+		err      error
+	}
+
+	results := make([]claimOutcome, numWorkers)
+	var startBarrier sync.WaitGroup
+	var doneBarrier sync.WaitGroup
+	startBarrier.Add(1)
+	doneBarrier.Add(numWorkers)
+
+	for i := 0; i < numWorkers; i++ {
+		workerIdx := i
+		go func() {
+			defer doneBarrier.Done()
+			startBarrier.Wait()
+
+			workerName := fmt.Sprintf("worker-%d", workerIdx)
+			claimed, claimErr := store.ClaimNextDue(ctx, workerName, 30*time.Second)
+			results[workerIdx] = claimOutcome{
+				workerID: workerName,
+				claimed:  claimed,
+				err:      claimErr,
+			}
+		}()
+	}
+
+	startBarrier.Done()
+	doneBarrier.Wait()
+
+	claimedByDB := make(map[contracts.DatabaseID][]ClaimedJob)
+	noJobCount := 0
+	for _, res := range results {
+		if res.err == nil {
+			dbID := res.claimed.Job.DatabaseID
+			claimedByDB[dbID] = append(claimedByDB[dbID], res.claimed)
+		} else if errors.Is(res.err, ErrNoJobAvailable) {
+			noJobCount++
+		} else {
+			t.Fatalf("unexpected claim error: %v", res.err)
+		}
+	}
+
+	// db-A must have exactly 1 running claim
+	if len(claimedByDB["db-A"]) != 1 {
+		t.Fatalf("expected exactly 1 claim on db-A, got %d", len(claimedByDB["db-A"]))
+	}
+	if claimedByDB["db-A"][0].Job.ID != jobA1.ID {
+		t.Fatalf("expected jobA1 claimed on db-A, got %s", claimedByDB["db-A"][0].Job.ID)
+	}
+
+	// db-B must have exactly 1 running claim
+	if len(claimedByDB["db-B"]) != 1 {
+		t.Fatalf("expected exactly 1 claim on db-B, got %d", len(claimedByDB["db-B"]))
+	}
+	if claimedByDB["db-B"][0].Job.ID != jobB1.ID {
+		t.Fatalf("expected jobB1 claimed on db-B, got %s", claimedByDB["db-B"][0].Job.ID)
+	}
+
+	// 6 remaining workers should get ErrNoJobAvailable
+	if noJobCount != numWorkers-2 {
+		t.Fatalf("expected %d ErrNoJobAvailable, got %d", numWorkers-2, noJobCount)
 	}
 }

@@ -26,6 +26,7 @@ type fakeJobsDB struct {
 	gates           map[string]string
 	gateJobs        map[string]string
 	gateExecs       map[string]string
+	claimLocks      map[string]bool
 	operationStatus string
 	definitionState string
 }
@@ -96,6 +97,7 @@ type fakeJobsConn struct {
 	stagedAttempts        []fakeAttemptRecord
 	stagedOperationStatus string
 	stagedDefinitionState string
+	heldClaimLocks        []string
 }
 
 func (c *fakeJobsConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
@@ -121,6 +123,10 @@ func (tx *fakeJobsTx) Commit() error {
 		tx.conn.db.attempts = tx.conn.stagedAttempts
 		tx.conn.db.operationStatus = tx.conn.stagedOperationStatus
 		tx.conn.db.definitionState = tx.conn.stagedDefinitionState
+		for _, dbID := range tx.conn.heldClaimLocks {
+			delete(tx.conn.db.claimLocks, dbID)
+		}
+		tx.conn.heldClaimLocks = nil
 		tx.conn.staged = nil
 		tx.conn.stagedAttempts = nil
 		tx.conn.stagedOperationStatus = ""
@@ -133,6 +139,10 @@ func (tx *fakeJobsTx) Commit() error {
 
 func (tx *fakeJobsTx) Rollback() error {
 	if tx.conn.inTx {
+		for _, dbID := range tx.conn.heldClaimLocks {
+			delete(tx.conn.db.claimLocks, dbID)
+		}
+		tx.conn.heldClaimLocks = nil
 		tx.conn.staged = nil
 		tx.conn.stagedAttempts = nil
 		tx.conn.stagedOperationStatus = ""
@@ -234,6 +244,51 @@ func (c *fakeJobsConn) QueryContext(_ context.Context, query string, args []driv
 		}
 		return &fakeSingleValRows{col: "to_regclass", val: nil}, nil
 
+	case strings.HasPrefix(trimmed, "SELECT COUNT(*)") && strings.Contains(trimmed, "FROM jobs") && strings.Contains(trimmed, "database_id = $1"):
+		dbID := args[0].Value.(string)
+		jobID := args[1].Value.(string)
+		status := args[2].Value.(string)
+		now := args[3].Value.(time.Time)
+		var count int64
+		for _, r := range c.staged {
+			if r.databaseID == dbID && r.id != jobID && r.status == status {
+				if r.leaseExpiresAt == nil {
+					count++
+				} else if exp, ok := r.leaseExpiresAt.(time.Time); ok && !exp.Before(now) {
+					count++
+				}
+			}
+		}
+		return &fakeSingleValRows{col: "count", val: count}, nil
+
+	case strings.HasPrefix(trimmed, "SELECT EXISTS") && strings.Contains(trimmed, "FROM database_execution_gates") && strings.Contains(trimmed, "g.reason IN ('PARTIAL'"):
+		dbID := args[0].Value.(string)
+		dir := args[1].Value.(string)
+		originExecID := args[2].Value.(string)
+		jobID := args[3].Value.(string)
+		execID := args[4].Value.(string)
+		status := args[5].Value.(string)
+
+		reason, gated := c.db.gates[dbID]
+		blocked := false
+		if gated {
+			isRecovery := (dir == string(contracts.DirectionResume) || dir == string(contracts.DirectionCompensate)) &&
+				(reason == string(contracts.GateReasonPartial) || reason == string(contracts.GateReasonPartiallyReverted))
+			isForwardWithOrigin := (dir == string(contracts.DirectionApply) || dir == string(contracts.DirectionForward)) &&
+				(reason == string(contracts.GateReasonPartial) || reason == string(contracts.GateReasonPartiallyReverted)) &&
+				originExecID != "" && originExecID == c.db.gateExecs[dbID]
+			gJob := c.db.gateJobs[dbID]
+			gExec := c.db.gateExecs[dbID]
+			matchesGateOwner := (gJob != "" && gJob == jobID) || (gExec != "" && gExec == execID)
+			isUnknownOwner := reason == string(contracts.GateReasonUnknown) && matchesGateOwner
+			isRunningOwner := status == string(contracts.JobStatusRunning) && matchesGateOwner
+
+			if !isRecovery && !isForwardWithOrigin && !isUnknownOwner && !isRunningOwner {
+				blocked = true
+			}
+		}
+		return &fakeSingleValRows{col: "exists", val: blocked}, nil
+
 	case strings.HasPrefix(trimmed, "SELECT EXISTS") && strings.Contains(trimmed, "FROM database_execution_gates"):
 		dbID := args[0].Value.(string)
 		jobID := args[1].Value.(string)
@@ -277,6 +332,9 @@ func (c *fakeJobsConn) QueryContext(_ context.Context, query string, args []driv
 			if activeDBs[r.databaseID] {
 				continue
 			}
+			if c.db.claimLocks != nil && c.db.claimLocks[r.databaseID] {
+				continue
+			}
 			if reason, gated := c.db.gates[r.databaseID]; gated {
 				isRecovery := (r.direction == string(contracts.DirectionResume) || r.direction == string(contracts.DirectionCompensate)) &&
 					(reason == string(contracts.GateReasonPartial) || reason == string(contracts.GateReasonPartiallyReverted))
@@ -300,6 +358,14 @@ func (c *fakeJobsConn) QueryContext(_ context.Context, query string, args []driv
 		})
 		if len(candidates) > 1 {
 			candidates = candidates[:1]
+		}
+		if len(candidates) > 0 {
+			dbID := candidates[0].databaseID
+			if c.db.claimLocks == nil {
+				c.db.claimLocks = make(map[string]bool)
+			}
+			c.db.claimLocks[dbID] = true
+			c.heldClaimLocks = append(c.heldClaimLocks, dbID)
 		}
 		return &fakeJobRows{records: candidates}, nil
 

@@ -131,6 +131,63 @@ func (s *PostgresJobStore) ClaimNextDue(
 		return ClaimedJob{}, ErrNoJobAvailable
 	}
 
+	// Double-check under transaction lock that no other active RUNNING job exists on the same target database.
+	var concurrentRunning int
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*)
+		 FROM jobs
+		 WHERE database_id = $1
+		   AND id <> $2
+		   AND status = $3
+		   AND (lease_expires_at IS NULL OR lease_expires_at >= $4)`,
+		string(candidate.DatabaseID),
+		string(candidate.ID),
+		string(contracts.JobStatusRunning),
+		now,
+	).Scan(&concurrentRunning); err != nil {
+		return ClaimedJob{}, fmt.Errorf("verify database concurrency for %s: %w", candidate.DatabaseID, err)
+	}
+	if concurrentRunning > 0 {
+		return ClaimedJob{}, ErrNoJobAvailable
+	}
+
+	// If gates exist, double-check that the candidate is still permitted by database_execution_gates.
+	if hasGates {
+		var gateBlocked bool
+		err := tx.QueryRowContext(
+			ctx,
+			`SELECT EXISTS (
+				SELECT 1
+				FROM database_execution_gates g
+				WHERE g.database_id = $1
+				  AND NOT (
+					(
+						g.reason IN ('PARTIAL', 'PARTIALLY_REVERTED')
+						AND (
+							$2 IN ('RESUME', 'COMPENSATE')
+							OR ($2 IN ('APPLY', 'FORWARD') AND $3 = g.execution_id AND g.execution_id <> '')
+						)
+					)
+					OR (g.reason = 'UNKNOWN' AND (g.job_id = $4 OR g.execution_id = $5))
+					OR ($6 = 'RUNNING' AND (g.job_id = $4 OR g.execution_id = $5))
+				  )
+			)`,
+			string(candidate.DatabaseID),
+			string(candidate.Direction),
+			string(candidate.Plan.OriginExecutionID),
+			string(candidate.ID),
+			string(candidate.ExecutionID),
+			string(candidate.Status),
+		).Scan(&gateBlocked)
+		if err != nil {
+			return ClaimedJob{}, fmt.Errorf("verify execution gate for database %s: %w", candidate.DatabaseID, err)
+		}
+		if gateBlocked {
+			return ClaimedJob{}, ErrNoJobAvailable
+		}
+	}
+
 	wasExpiredRunning := candidate.Status == contracts.JobStatusRunning
 	wasUnknown := candidate.Status == contracts.JobStatusUnknown
 	if wasExpiredRunning {
@@ -709,6 +766,7 @@ func selectCandidateJobForClaim(
 			  AND active.lease_expires_at IS NOT NULL
 			  AND active.lease_expires_at >= $1
 		  )` + gateClause + `
+		  AND pg_try_advisory_xact_lock(hashtext('if3110_job_claim_per_db'), hashtext(j.database_id))
 		ORDER BY j.available_at ASC, j.created_at ASC
 		LIMIT 1
 		FOR UPDATE SKIP LOCKED
