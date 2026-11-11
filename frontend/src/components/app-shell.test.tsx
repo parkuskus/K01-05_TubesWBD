@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { AppShell } from "./app-shell";
 import { WorkspaceProvider } from "./workspace-provider";
@@ -56,6 +56,35 @@ it("exposes admin navigation only to an admin and marks nested pages as active",
   );
   expect(screen.getByRole("link", { name: "Database" }).getAttribute("aria-current")).toBe("page");
 });
+
+it.each(["/activity", "/unknown"])(
+  "focuses the current or first navigation link when opening mobile navigation at %s",
+  async (route) => {
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn(() => new EventTarget()),
+    );
+    pathname = route;
+    const user = userEvent.setup();
+    render(
+      <AppShell>
+        <p>Konten</p>
+      </AppShell>,
+    );
+    const trigger = screen.getByRole("button", { name: "Buka navigasi" });
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    const dialog = screen.getByRole("dialog");
+    expect(document.activeElement).toBe(
+      within(dialog).getByRole("link", {
+        name: route === "/activity" ? "Aktivitas" : "Database",
+      }),
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(document.activeElement).toBe(trigger);
+  },
+);
 
 it("closes mobile navigation at the desktop breakpoint and restores page interaction", async () => {
   const desktop = Object.assign(new EventTarget(), {

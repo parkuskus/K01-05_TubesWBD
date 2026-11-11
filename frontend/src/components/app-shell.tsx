@@ -115,6 +115,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const [menuOpen, setMenuOpen] = useState(false);
   const mainRef = useRef<HTMLElement>(null);
+  const mobileNavigationRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const desktop = window.matchMedia(desktopMediaQuery);
@@ -152,7 +153,18 @@ export function AppShell({ children }: { children: ReactNode }) {
             <DialogPrimitive.Portal>
               <DialogPrimitive.Overlay className="fixed inset-0 z-40 bg-ink/35 lg:hidden" />
               <DialogPrimitive.Content
+                ref={mobileNavigationRef}
                 className="fixed inset-y-0 left-0 z-50 w-[min(20rem,90vw)] overflow-y-auto bg-ground lg:hidden"
+                onOpenAutoFocus={(event) => {
+                  const link =
+                    mobileNavigationRef.current?.querySelector<HTMLAnchorElement>(
+                      'nav a[aria-current="page"]',
+                    ) ?? mobileNavigationRef.current?.querySelector<HTMLAnchorElement>("nav a");
+                  if (link) {
+                    event.preventDefault();
+                    link.focus();
+                  }
+                }}
                 onCloseAutoFocus={(event) => {
                   if (window.matchMedia(desktopMediaQuery).matches) {
                     event.preventDefault();
