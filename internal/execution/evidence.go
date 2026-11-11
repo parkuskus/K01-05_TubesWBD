@@ -2,6 +2,7 @@ package execution
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -122,6 +123,31 @@ func (r *TargetCommitEvidenceReader) BatchProgress(ctx context.Context, database
 		return contracts.BatchCheckpointState{}, err
 	}
 	return ReadBatchProgress(ctx, pool, executionID)
+}
+
+func (r *TargetCommitEvidenceReader) RollbackOrigins(ctx context.Context, databaseID contracts.DatabaseID, nextVersion int64) (map[string]contracts.ExecutionID, error) {
+	pool, err := r.provider.Pool(ctx, databaseID)
+	if err != nil {
+		return nil, err
+	}
+	origins := make(map[string]contracts.ExecutionID)
+	var migrationID string
+	var origin contracts.ExecutionID
+	err = pool.QueryRowContext(ctx, `SELECT rollback.migration_id,rollback.reverts_execution_id
+		FROM if3110_platform.migration_history_v2 rollback
+		JOIN if3110_platform.migration_history_v2 original
+		  ON original.execution_id=rollback.reverts_execution_id AND original.migration_id=rollback.migration_id
+		WHERE rollback.direction='ROLLBACK' AND rollback.version=$1
+		  AND original.direction IN ('APPLY','FORWARD') AND original.execution_id<>rollback.execution_id
+		ORDER BY rollback.id DESC LIMIT 1`, nextVersion).Scan(&migrationID, &origin)
+	if errors.Is(err, sql.ErrNoRows) || IsMissingTargetSchemaError(err) {
+		return origins, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read forward rollback origin: %w", err)
+	}
+	origins[migrationID] = origin
+	return origins, nil
 }
 
 var _ contracts.CommitEvidenceReader = (*TargetCommitEvidenceReader)(nil)
