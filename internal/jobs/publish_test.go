@@ -24,6 +24,8 @@ type fakeJobsDB struct {
 	rows            []fakeJobRecord
 	attempts        []fakeAttemptRecord
 	gates           map[string]string
+	gateJobs        map[string]string
+	gateExecs       map[string]string
 	operationStatus string
 	definitionState string
 }
@@ -232,6 +234,21 @@ func (c *fakeJobsConn) QueryContext(_ context.Context, query string, args []driv
 		}
 		return &fakeSingleValRows{col: "to_regclass", val: nil}, nil
 
+	case strings.HasPrefix(trimmed, "SELECT EXISTS") && strings.Contains(trimmed, "FROM database_execution_gates"):
+		dbID := args[0].Value.(string)
+		jobID := args[1].Value.(string)
+		execID := args[2].Value.(string)
+		reason := c.db.gates[dbID]
+		exists := false
+		if reason == string(contracts.GateReasonUnknown) {
+			gJob := c.db.gateJobs[dbID]
+			gExec := c.db.gateExecs[dbID]
+			if (gJob == "" && gExec == "") || gJob == jobID || gExec == execID {
+				exists = true
+			}
+		}
+		return &fakeSingleValRows{col: "exists", val: exists}, nil
+
 	case strings.Contains(trimmed, "FROM jobs j") && strings.Contains(trimmed, "FOR UPDATE SKIP LOCKED"):
 		now := args[0].Value.(time.Time)
 		activeDBs := make(map[string]bool)
@@ -245,9 +262,11 @@ func (c *fakeJobsConn) QueryContext(_ context.Context, query string, args []driv
 
 		var candidates []fakeJobRecord
 		for _, r := range c.staged {
-			duePending := (r.status == string(contracts.JobStatusPending) || r.status == string(contracts.JobStatusRetryWait)) && !r.availableAt.After(now)
+			duePending := (r.status == string(contracts.JobStatusPending) ||
+				r.status == string(contracts.JobStatusRetryWait) ||
+				r.status == string(contracts.JobStatusUnknown)) && !r.availableAt.After(now)
 			expiredRunning := false
-			if r.status == string(contracts.JobStatusRunning) && r.retryCount < r.maxRetries {
+			if r.status == string(contracts.JobStatusRunning) && r.retryCount <= r.maxRetries {
 				if exp, ok := r.leaseExpiresAt.(time.Time); ok && exp.Before(now) {
 					expiredRunning = true
 				}
@@ -261,7 +280,12 @@ func (c *fakeJobsConn) QueryContext(_ context.Context, query string, args []driv
 			if reason, gated := c.db.gates[r.databaseID]; gated {
 				isRecovery := (r.direction == string(contracts.DirectionResume) || r.direction == string(contracts.DirectionCompensate)) &&
 					(reason == string(contracts.GateReasonPartial) || reason == string(contracts.GateReasonPartiallyReverted))
-				if !isRecovery {
+				gJob := c.db.gateJobs[r.databaseID]
+				gExec := c.db.gateExecs[r.databaseID]
+				matchesGateOwner := (gJob != "" && gJob == r.id) || (gExec != "" && gExec == r.executionID)
+				isUnknownOwner := reason == string(contracts.GateReasonUnknown) && matchesGateOwner
+				isRunningOwner := r.status == string(contracts.JobStatusRunning) && matchesGateOwner
+				if !isRecovery && !isUnknownOwner && !isRunningOwner {
 					continue
 				}
 			}

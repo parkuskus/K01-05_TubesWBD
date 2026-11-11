@@ -150,12 +150,40 @@ func ClearTargetMigrationGate(ctx context.Context, exec sqlExecer) error {
 	return nil
 }
 
+// PreRevalidateReconciler is an optional interface implemented by executors that
+// inspect target commit proofs under the session advisory lock before Worker.ProcessOnce
+// runs preflight revalidation.
+type PreRevalidateReconciler interface {
+	ReconcileBeforeRevalidate(ctx context.Context, lock *TargetSessionLock, job jobs.Job) (ReconcileResult, error)
+}
+
 // ReconcileResult reports the outcome of inspecting target commit proofs for an
 // interrupted or UNKNOWN execution while holding the target session advisory lock.
 type ReconcileResult struct {
-	ProofFound  bool
-	Proof       ExecutionCommitProof
-	GateCleared bool
+	ProofFound          bool
+	Proof               ExecutionCommitProof
+	GateCleared         bool
+	CommittedBatches    int
+	CommittedRows       int64
+	TotalScopeRows      int64
+	LastCommittedCursor string
+	ReconciledStatus    contracts.JobStatus
+	ReconciledAttempt   contracts.AttemptStatus
+	ReconciledErrorCode string
+	ReconciledErrorMsg  string
+}
+
+func gateMatchesJob(gateExecID contracts.ExecutionID, gateJobID contracts.JobID, job jobs.Job) bool {
+	if gateJobID != "" && gateJobID == job.ID {
+		return true
+	}
+	if gateExecID == "" || gateExecID == job.ExecutionID {
+		return true
+	}
+	if job.Plan.OriginExecutionID != "" && gateExecID == job.Plan.OriginExecutionID {
+		return true
+	}
+	return false
 }
 
 // ReconcileUnknownExecution inspects if3110_platform.execution_commits on a locked
@@ -186,24 +214,135 @@ func ReconcileUnknownExecution(
 	if err != nil {
 		return ReconcileResult{}, err
 	}
-
-	// Clear any UNKNOWN gate left by the interrupted attempt now that the session
-	// lock is held and the commit outcome is deterministically known.
-	gateCleared := false
-	head, headErr := ReadActiveHead(ctx, lock.Conn())
-	if headErr == nil && head.UnresolvedReason == contracts.GateReasonUnknown &&
-		(head.UnresolvedExecutionID == "" || head.UnresolvedExecutionID == job.ExecutionID) {
-		if err := ClearTargetMigrationGate(ctx, lock.Conn()); err != nil {
+	if !found && job.Mode == contracts.ModeBatch && job.Direction == contracts.DirectionResume && job.Plan.OriginExecutionID != "" {
+		proof, found, err = LookupCommitProof(ctx, lock.Conn(), job.Plan.OriginExecutionID, CommitPhaseFinalize, 0)
+		if err != nil {
 			return ReconcileResult{}, err
 		}
-		gateCleared = true
+	}
+
+	var (
+		committedBatches    int
+		committedRows       int64
+		totalScopeRows      int64
+		lastCommittedCursor string
+		ckpt                BatchCheckpointRecord
+		ckptFound           bool
+	)
+	if job.Mode == contracts.ModeBatch {
+		ckptExecID := job.ExecutionID
+		if job.Plan.OriginExecutionID != "" {
+			ckptExecID = job.Plan.OriginExecutionID
+		}
+		if c, ok, ckptErr := ReadBatchCheckpoint(ctx, lock.Conn(), ckptExecID); ckptErr == nil && ok {
+			ckpt = c
+			ckptFound = true
+			if job.Direction == contracts.DirectionCompensate || job.Direction == contracts.DirectionRollback {
+				rem := c.CommittedBatches - c.CompensatedBatches
+				if rem < 0 {
+					rem = 0
+				}
+				if !found {
+					committedBatches = rem
+					committedRows = c.CommittedRows
+				}
+				totalScopeRows = c.TotalRows
+			} else {
+				committedBatches = c.CommittedBatches
+				committedRows = c.CommittedRows
+				totalScopeRows = c.TotalRows
+				lastCommittedCursor = formatCursor(c.CommittedBatches, c.LastCursor)
+			}
+		} else if found {
+			committedRows = proof.AffectedRows
+			lastCommittedCursor = proof.CursorAfter
+		}
+	} else if found {
+		committedRows = proof.AffectedRows
+	}
+
+	head, headErr := ReadActiveHead(ctx, lock.Conn())
+	wasUnknownGate := false
+	gateCleared := false
+
+	if headErr == nil && head.UnresolvedReason == contracts.GateReasonUnknown &&
+		gateMatchesJob(head.UnresolvedExecutionID, "", job) {
+		wasUnknownGate = true
 	}
 
 	if gates != nil {
 		if gateRec, exists, err := gates.GetGate(ctx, job.DatabaseID); err != nil {
 			return ReconcileResult{}, err
 		} else if exists && gateRec.Reason == contracts.GateReasonUnknown &&
-			(gateRec.ExecutionID == "" || gateRec.ExecutionID == job.ExecutionID) {
+			gateMatchesJob(gateRec.ExecutionID, gateRec.JobID, job) {
+			wasUnknownGate = true
+		}
+	}
+
+	// If final commit proof does not exist for a BATCH job, check whether an interrupted
+	// attempt left committed batches on the target DB that must be reconciled to PARTIAL / PARTIALLY_REVERTED.
+	if !found && job.Mode == contracts.ModeBatch && ckptFound && ckpt.CommittedBatches > 0 {
+		ckptExecID := job.ExecutionID
+		if job.Plan.OriginExecutionID != "" {
+			ckptExecID = job.Plan.OriginExecutionID
+		}
+		alreadyPartialForThisJob := (job.Direction == contracts.DirectionApply || job.Direction == contracts.DirectionForward) &&
+			headErr == nil &&
+			head.UnresolvedExecutionID == job.ExecutionID &&
+			(head.UnresolvedReason == contracts.GateReasonPartial || head.UnresolvedReason == contracts.GateReasonPartiallyReverted)
+
+		if wasUnknownGate || alreadyPartialForThisJob {
+			targetReason := contracts.GateReasonPartial
+			targetStatus := contracts.JobStatusPartial
+			errCode := "UNKNOWN_RECONCILED_PARTIAL"
+			if ckpt.CompensatedBatches > 0 || (headErr == nil && head.UnresolvedReason == contracts.GateReasonPartiallyReverted) {
+				targetReason = contracts.GateReasonPartiallyReverted
+				targetStatus = contracts.JobStatusPartiallyReverted
+				errCode = "UNKNOWN_RECONCILED_PARTIALLY_REVERTED"
+			}
+			errMsg := "reconciled committed batch checkpoint under target session lock"
+			if err := SetTargetMigrationGate(ctx, lock.Conn(), ckptExecID, targetReason); err != nil {
+				return ReconcileResult{}, err
+			}
+			if gates != nil {
+				if err := gates.SetGate(ctx, job.DatabaseID, ckptExecID, job.ID, targetReason, errMsg); err != nil {
+					return ReconcileResult{}, err
+				}
+			}
+			return ReconcileResult{
+				ProofFound:          false,
+				GateCleared:         wasUnknownGate,
+				CommittedBatches:    committedBatches,
+				CommittedRows:       committedRows,
+				TotalScopeRows:      totalScopeRows,
+				LastCommittedCursor: lastCommittedCursor,
+				ReconciledStatus:    targetStatus,
+				ReconciledAttempt:   contracts.AttemptStatusFailed,
+				ReconciledErrorCode: errCode,
+				ReconciledErrorMsg:  errMsg,
+			}, nil
+		}
+	}
+
+	// Clear any UNKNOWN gate left by the interrupted attempt now that the session
+	// lock is held and the commit outcome is deterministically known.
+	if headErr == nil && head.UnresolvedReason == contracts.GateReasonUnknown &&
+		gateMatchesJob(head.UnresolvedExecutionID, "", job) {
+		if err := ClearTargetMigrationGate(ctx, lock.Conn()); err != nil {
+			return ReconcileResult{}, err
+		}
+		gateCleared = true
+	}
+	if found && headErr == nil && head.UnresolvedReason != "" &&
+		gateMatchesJob(head.UnresolvedExecutionID, "", job) {
+		_ = ClearTargetMigrationGate(ctx, lock.Conn())
+	}
+
+	if gates != nil {
+		if gateRec, exists, err := gates.GetGate(ctx, job.DatabaseID); err != nil {
+			return ReconcileResult{}, err
+		} else if exists && (gateRec.Reason == contracts.GateReasonUnknown || found) &&
+			gateMatchesJob(gateRec.ExecutionID, gateRec.JobID, job) {
 			if err := gates.ClearGate(ctx, job.DatabaseID); err != nil {
 				return ReconcileResult{}, err
 			}
@@ -212,10 +351,27 @@ func ReconcileUnknownExecution(
 	}
 
 	return ReconcileResult{
-		ProofFound:  found,
-		Proof:       proof,
-		GateCleared: gateCleared,
+		ProofFound:          found,
+		Proof:               proof,
+		GateCleared:         gateCleared,
+		CommittedBatches:    committedBatches,
+		CommittedRows:       committedRows,
+		TotalScopeRows:      totalScopeRows,
+		LastCommittedCursor: lastCommittedCursor,
 	}, nil
+}
+
+// ReconcileBeforeRevalidate implements PreRevalidateReconciler on RecoveryExecutor.
+func (r *RecoveryExecutor) ReconcileBeforeRevalidate(
+	ctx context.Context,
+	lock *TargetSessionLock,
+	job jobs.Job,
+) (ReconcileResult, error) {
+	var gates GateStore
+	if r != nil {
+		gates = r.gates
+	}
+	return ReconcileUnknownExecution(ctx, lock, gates, job)
 }
 
 // RecoveryExecutor wraps a PlanExecutor with pre-execution commit proof
@@ -272,10 +428,25 @@ func (r *RecoveryExecutor) Execute(ctx context.Context, env ExecutionEnv) (Execu
 	// UNKNOWN-01: Commit proof exists! Reconcile to SUCCESS without re-executing user SQL.
 	if reconciled.ProofFound {
 		return ExecutionResult{
-			JobStatus:     contracts.JobStatusSuccess,
-			AttemptStatus: contracts.AttemptStatusCommitted,
-			ExecutedSQL:   reconciled.Proof.ExecutedSQL,
-			CommittedRows: reconciled.Proof.AffectedRows,
+			JobStatus:           contracts.JobStatusSuccess,
+			AttemptStatus:       contracts.AttemptStatusCommitted,
+			ExecutedSQL:         reconciled.Proof.ExecutedSQL,
+			CommittedBatches:    reconciled.CommittedBatches,
+			CommittedRows:       reconciled.CommittedRows,
+			TotalScopeRows:      reconciled.TotalScopeRows,
+			LastCommittedCursor: reconciled.LastCommittedCursor,
+		}, nil
+	}
+	if reconciled.ReconciledStatus != "" {
+		return ExecutionResult{
+			JobStatus:           reconciled.ReconciledStatus,
+			AttemptStatus:       reconciled.ReconciledAttempt,
+			ErrorCode:           reconciled.ReconciledErrorCode,
+			ErrorMessage:        reconciled.ReconciledErrorMsg,
+			CommittedBatches:    reconciled.CommittedBatches,
+			CommittedRows:       reconciled.CommittedRows,
+			TotalScopeRows:      reconciled.TotalScopeRows,
+			LastCommittedCursor: reconciled.LastCommittedCursor,
 		}, nil
 	}
 
