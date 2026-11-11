@@ -43,6 +43,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Install dependencies
         run: npm ci
+      - name: Check browser fixture guards
+        run: python3 -m unittest discover -s ../scripts -p 'test_browser_fixture.py'
       - name: Lint
         run: npm run lint
       - name: Check formatting
