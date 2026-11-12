@@ -62,9 +62,39 @@ func TestRedactPostgresURL(t *testing.T) {
 			leak: "my secret pw",
 		},
 		{
+			name: "libpq whitespace around equals",
+			raw:  "host=localhost password = 'synthetic secret' dbname=target_test_a",
+			want: "host=localhost password = REDACTED dbname=target_test_a",
+			leak: "synthetic",
+		},
+		{
+			name: "libpq escaped space",
+			raw:  `host=localhost password=synthetic\ secret dbname=target_test_a`,
+			want: "host=localhost password=REDACTED dbname=target_test_a",
+			leak: "secret",
+		},
+		{
+			name: "libpq escaped quote",
+			raw:  `host=localhost password = 'synthetic\' secret' dbname=target_test_a`,
+			want: "host=localhost password = REDACTED dbname=target_test_a",
+			leak: "secret",
+		},
+		{
+			name: "malformed keyword DSN fails closed",
+			raw:  "host=localhost password synthetic-secret",
+			want: redacted,
+			leak: "synthetic-secret",
+		},
+		{
 			name: "malformed uri still redacts credentials",
 			raw:  "postgres://user:bad%zzpw@localhost:5432/target_test_a",
 			leak: "bad%zzpw",
+		},
+		{
+			name: "malformed uri hides query credentials too",
+			raw:  "postgres://user:bad%zzpw@localhost/target_test_a?password=synthetic-secret",
+			want: redacted,
+			leak: "synthetic-secret",
 		},
 		{
 			name: "empty",
