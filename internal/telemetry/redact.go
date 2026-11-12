@@ -134,11 +134,6 @@ func RedactPostgresURL(raw string) string {
 	if strings.Contains(trimmed, "://") {
 		u, err := url.Parse(trimmed)
 		if err != nil {
-			if schemeEnd := strings.Index(trimmed, "://"); schemeEnd >= 0 {
-				if at := strings.Index(trimmed[schemeEnd+3:], "@"); at >= 0 {
-					return trimmed[:schemeEnd+3] + "REDACTED@" + trimmed[schemeEnd+3+at+1:]
-				}
-			}
 			return redacted
 		}
 		if u.User != nil {
@@ -191,11 +186,19 @@ func redactLibpqKeywords(dsn string) string {
 		}
 		key := dsn[keyStart:i]
 		out.WriteString(key)
+		for i < n && unicode.IsSpace(rune(dsn[i])) {
+			out.WriteByte(dsn[i])
+			i++
+		}
 		if i >= n || dsn[i] != '=' {
-			continue
+			return redacted
 		}
 		out.WriteByte('=')
 		i++
+		for i < n && unicode.IsSpace(rune(dsn[i])) {
+			out.WriteByte(dsn[i])
+			i++
+		}
 
 		valStart := i
 		if i < n && dsn[i] == '\'' {
@@ -213,6 +216,10 @@ func redactLibpqKeywords(dsn string) string {
 			}
 		} else {
 			for i < n && !unicode.IsSpace(rune(dsn[i])) {
+				if dsn[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
 				i++
 			}
 		}

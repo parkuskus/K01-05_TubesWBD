@@ -1,234 +1,191 @@
-# IF3110 Database Management & Migration Platform
+# Teras Data — IF3110 Milestone 2
 
-Aplikasi berbasis web untuk mengelola koneksi database PostgreSQL, melihat struktur schema dan isi tabel secara read-only, serta membuat dan menjalankan SQL migration dengan akses berbasis grup.
+Platform pengelolaan koneksi PostgreSQL, viewer schema/data read-only, dan SQL migration dengan approval seluruh grup serta eksekusi asynchronous. Repository ini melanjutkan Milestone 1.
 
-Dibuat untuk Tugas Besar Milestone 1 IF3110 Pengembangan Aplikasi Berbasis Web.
+## Stack dan proses
 
-## Tech Stack
+- **Go API** (`cmd/web`, default `:8080`): session, CSRF, RBAC, administrasi, viewer, definisi/review, enqueue, job/history. Runtime memakai `APIOnly: true`.
+- **Go worker** (`cmd/worker`): antrean PostgreSQL persisten, target session advisory lock, transaksi biasa/batch, checkpoint, retry dan rekonsiliasi bukti commit.
+- **Next.js SPA** (`frontend`, default `:3000`): Next 16, React 19, TypeScript, Tailwind v4 dan TanStack Query. Navigasi dan pembaruan data menggunakan API Go.
+- **PostgreSQL**: database platform menyimpan metadata, sesi dan queue; database target menyimpan data pengguna serta proof/history/checkpoint eksekusi.
+- Password akun memakai bcrypt; password koneksi target dienkripsi AES-256-GCM. Structured JSON logs dan OpenTelemetry console exporter tersedia pada API/worker.
 
-- **Backend**: Go 1.24 (`net/http`), PostgreSQL (`pgx/v5`)
-- **Frontend**: Server-rendered HTML dengan [`a-h/templ`](https://templ.guide/) dan vanilla CSS
-- **Security**: `bcrypt` untuk password hashing, AES-256-GCM untuk enkripsi kredensial database target, serta proteksi CSRF (`gorilla/csrf`)
+Prasyarat: Go sesuai [`go.mod`](go.mod) (minimum 1.23), Node.js **24+**, npm, PostgreSQL **16+** dan Python 3 untuk guard fixture browser. CI memakai Node 24/PostgreSQL 16; hasil lokal beserta batasnya tercatat dalam [audit terbaru](peluru/09-audit-main-2026-11-12.md).
 
-## Fitur Utama
+## Menjalankan development
 
-- **Autentikasi dan Manajemen Sesi**
-  Login menggunakan username dan password dengan sesi berbasis PostgreSQL (idle timeout 30 menit, absolute timeout 12 jam, dan rotasi token berkala).
-- **Administrasi Platform (Platform Admin)**
-  Kelola akun pengguna, grup, anggota grup, serta pembagian hak akses grup ke setiap database target (`View Only` atau `View + Edit`). Perubahan yang mengurangi hak akses otomatis mencabut sesi aktif pengguna terdampak.
-- **Manajemen Koneksi Database Target**
-- **Database Schema & Data Viewer**
-  Simpan, uji koneksi, ubah, dan hapus koneksi PostgreSQL target. Password database disimpan terenkripsi menggunakan AES-256-GCM.
-  Jelajahi schema, daftar tabel, detail kolom, constraint, index, serta isi tabel secara read-only dengan pagination.
-- **SQL Migration Management**
-  Riwayat M1 tetap dapat dibaca, tetapi route HTML M1 untuk membuat, mengedit, atau menjalankan migration telah dinonaktifkan. Semua perubahan baru harus melalui workflow M2 dengan approval dan execution queue.
-- **Schema Diff & Auto-Draft Migration (Bonus)**
-  Bandingkan dua schema PostgreSQL dan hasilkan draft SQL migration secara otomatis dari perbedaannya.
+Jalankan perintah berikut dari root repository. Siapkan database platform kosong dan role yang dapat membuat tabel/schema. Gunakan database target yang berbeda; role target memerlukan izin SQL migration dan metadata `if3110_platform`.
 
-## Struktur Direktori
-
-```text
-cmd/
-  migrate/           CLI migrasi schema database platform (versioned + SHA-256 checksum ledger)
-  seedbench/         Generator dataset deterministik (COPY protocol) untuk benchmark >1 detik
-  web/               Entrypoint server HTTP
-  worker/            Proses background worker untuk antrean job durable & eksekusi batch
-internal/
-  app/               Inisialisasi aplikasi dan routing utama
-  approval/          Operation request, full-group leader approval, dan revalidasi pre-eksekusi
-  auth/              Autentikasi, sesi PostgreSQL, dan middleware CSRF
-  config/            Pembacaan konfigurasi environment dan .env
-  contracts/         Kontrak lintas komponen (ExecutionPlan, JobQueue, CommitEvidence, dll.)
-  database/          Koneksi database target, enkripsi kredensial, viewer, dan schema diff
-  definition/        Penyimpanan definisi/revisi migration M2 dan static validator
-  execution/         Worker runtime, session advisory lock, ordinary/batch executor, dan recovery
-  jobs/              Antrean job durable PostgreSQL, lease heartbeat, retry, dan progress reader
-  migration/         Penyimpanan draft, eksekusi transaksional, dan riwayat migration
-  platform/          Logika domain user, grup, dan hak akses (RBAC)
-  platformdb/        Koneksi database platform dan skrip migrasi internal
-  platformui/        Handler dan template UI untuk halaman admin platform
-  telemetry/         Instrumentasi structured logging (slog) dan OpenTelemetry tracing
-  web/               Handler dan template halaman beranda dan login
-web/static/          File CSS statis
+```bash
+cp .env.example .env
+cp frontend/.env.example frontend/.env.local
+openssl rand -hex 32
+openssl rand -hex 32
 ```
 
-## Prasyarat
+Isi `.env` dengan konfigurasi lokal. Dua hasil `openssl` digunakan sebagai **dua key berbeda**:
 
-- Go 1.24+
-- PostgreSQL (lokal atau container)
+```dotenv
+PORT=8080
+APP_ENV=development
+FRONTEND_ORIGIN=http://localhost:3000
+PLATFORM_DATABASE_URL=postgres://platform_app:YOUR_PASSWORD@localhost:5432/platform_dev?sslmode=disable
+SECURE_COOKIES=false
+CSRF_AUTH_KEY=<64-karakter-hex>
+DATABASE_CREDENTIAL_KEY=<64-karakter-hex-berbeda>
+INITIAL_ADMIN_USERNAME=admin
+INITIAL_ADMIN_PASSWORD=<password-lokal-minimal-8-karakter>
+```
 
-## Cara Menjalankan
+`frontend/.env.local` memuat `GO_API_ORIGIN=http://127.0.0.1:8080`. Environment proses mengungguli `.env` backend. Jangan membagikan `.env`, cookie, password, atau key.
 
-1. **Salin file konfigurasi `.env`**
+```bash
+go mod download
+make frontend-install
+make migrate
+```
 
-   ```bash
-   cp .env.example .env
-   ```
+Lalu jalankan **tiga terminal** dari root:
 
-2. **Siapkan database PostgreSQL**
+```bash
+# Terminal 1: API
+make run
+```
 
-   Buat database untuk platform (misalnya `platform_dev`), lalu sesuaikan nilai `PLATFORM_DATABASE_URL` di `.env`:
+```bash
+# Terminal 2: worker
+make worker
+```
 
-   ```env
-   PORT=8080
-   APP_ENV=development
-   PLATFORM_DATABASE_URL=postgres://postgres:password@localhost:5432/platform_dev?sslmode=disable
-   SECURE_COOKIES=false
-   CSRF_AUTH_KEY=<64-karakter-hex>
-   DATABASE_CREDENTIAL_KEY=<64-karakter-hex>
-   INITIAL_ADMIN_USERNAME=admin
-   INITIAL_ADMIN_PASSWORD=admin12345
-   ```
+```bash
+# Terminal 3: SPA
+make frontend-dev
+```
 
-   Untuk membuat kunci hex 32-byte (`CSRF_AUTH_KEY` dan `DATABASE_CREDENTIAL_KEY`):
+Buka **http://localhost:3000/login**. URL `:8080/login` bukan halaman UI M2. Admin awal dibuat oleh API hanya saat tabel pengguna kosong. API dan worker saat ini sama-sama menjalankan migration runner berledger/checksum dan advisory lock saat startup; `make migrate` memungkinkan upgrade diperiksa dahulu.
 
-   ```bash
-   openssl rand -hex 32
-   ```
+## Build dan production
 
-3. **Download dependency dan jalankan server**
+```bash
+# Rewrites tujuan API dibekukan ketika Next melakukan build.
+GO_API_ORIGIN=http://127.0.0.1:8080 make frontend-build
+make frontend-start
+go build ./...
+```
 
-   ```bash
-   go mod download
-   go run ./cmd/web
-   ```
+`frontend-start` menjalankan hasil build Next, tetap membutuhkan API dan worker terpisah. Tidak ada static export yang cukup dijalankan sendiri. Jalankan `cmd/web`/`cmd/worker` sebagai proses layanan; konfigurasi `.env` backend dimuat relatif terhadap working directory proses.
 
-   Atau menggunakan `Makefile`:
+Untuk deployment HTTPS, set `APP_ENV=production`, `SECURE_COOKIES=true` dan `FRONTEND_ORIGIN=https://<host-publik>` tanpa path. Arahkan trafik browser ke Next melalui reverse proxy HTTPS; `/api/*` diteruskan Next ke Go internal. Jika origin Go berubah, **build ulang Next**. Gunakan hostname publik konsisten agar cookie sesi/CSRF tetap tersedia setelah reload/deep link. `GO_API_ORIGIN` adalah konfigurasi server Next; kredensial/key tidak masuk `NEXT_PUBLIC_*`. Deployment HTTPS belum dibuktikan oleh audit lokal.
 
-   ```bash
-   make run
-   ```
+## Alur penggunaan
 
-   Saat pertama kali dijalankan, aplikasi otomatis menerapkan schema internal platform dan membuat akun admin awal dari `INITIAL_ADMIN_USERNAME` dan `INITIAL_ADMIN_PASSWORD` jika tabel pengguna masih kosong.
+1. Admin membuat user, grup, membership dan leader dari halaman **Pengguna/Grup**. Leader harus anggota grup; siapkan pengganti sebelum menghapus membership leader.
+2. Admin menambah koneksi dari **Koneksi**, lalu menguji koneksi dan memberi grant grup **View Only** atau **View + Edit**. Admin platform tidak otomatis mendapat akses target. Pengguna dengan beberapa grup memperoleh grant tertinggi.
+3. Pilih database, jelajahi schema/tabel/kolom/constraint/index dan data read-only. Pagination viewer berisi maksimal 50 row per halaman. Schema diff dapat menyiapkan SQL draft; lengkapi down atau alasan irreversible.
+4. Editor menyimpan migration berisi SQL up/down atau irreversible + alasan, catatan kompatibilitas, dan mode `NORMAL`/`BATCH`. Validasi bersifat statis; leader tetap perlu meninjau dampak pada aplikasi.
+5. Ajukan review. **Setiap grup berakses**, termasuk View Only, perlu approval leader masing-masing. Pengaju tidak mendapat auto-approval; leader yang memimpin beberapa grup tetap memberi vote untuk tiap grup.
+6. Pengaju memasukkan request yang sudah disetujui ke queue. API mengembalikan **202 + job ID**; worker menjalankan SQL. Halaman job memperbarui status/progress dan attempt; navigasi SPA tetap tersedia selama eksekusi.
+7. History hanya memuat eksekusi committed. **Hide rollback** menyembunyikan pasangan execution asli dan rollback sukses berdasarkan execution ID. Attempt gagal tetap tersedia pada detail job. Rollback hanya untuk head reversible terakhir; forward menjalankan up asli melalui review/job baru.
 
-4. **Buka di browser**
+SQL yang pernah masuk percobaan eksekusi terkunci. Perbaikan menggunakan migration baru. Perubahan policy/leader/grant atau revisi koneksi dapat membuat approval lama stale; ajukan review baru setelah masalahnya diselesaikan. Rename koneksi mempertahankan revision; rotasi password/username/SSL menaikkannya. Perubahan host/port/database ditolak ketika masih terikat request/job/gate yang dilindungi.
 
-   Akses `http://localhost:8080/login` dan masuk menggunakan akun admin yang telah dikonfigurasi.
+Mode batch mendukung template satu `UPDATE`, key integer unik/tetap, schema/tabel/key/scope dan batch size **1–10.000**. Scope dibekukan di target; setiap batch memiliki transaksi dan checkpoint atomik. Status `PARTIAL`, `PARTIALLY_REVERTED` atau `UNKNOWN` menahan migration berikutnya sampai pemulihan sah. Langkah recovery, contoh SQL, troubleshooting, dan batas yang masih terbuka ada pada [runbook runtime/demo](docs/milestone-2/runtime-and-demo.md).
 
-## Variabel Environment
+## Route dan kontrak API
 
-| Variabel | Wajib | Keterangan |
-| :--- | :---: | :--- |
-| `PLATFORM_DATABASE_URL` | Ya | Connection string PostgreSQL untuk metadata platform |
-| `CSRF_AUTH_KEY` | Ya | Kunci 32-byte (hex 64 karakter / base64) untuk validasi CSRF |
-| `DATABASE_CREDENTIAL_KEY` | Ya | Kunci 32-byte (hex 64 karakter / base64) untuk enkripsi password DB target |
-| `PORT` | Tidak | Port HTTP server (default: `8080`) |
-| `APP_ENV` | Tidak | Mode environment (`development` / `production`) |
-| `SECURE_COOKIES` | Tidak | Set `true` jika berjalan di balik HTTPS (default: `false`) |
-| `INITIAL_ADMIN_USERNAME` | Tidak | Username admin awal saat database masih kosong |
-| `INITIAL_ADMIN_PASSWORD` | Tidak | Password admin awal (minimal 8 karakter, wajib bersama username) |
-| `WORKER_ID` | Tidak | Identitas unik instance worker (`<hostname>-<pid>` jika kosong) |
-| `WORKER_CONCURRENCY` | Tidak | Jumlah slot eksekusi paralel lintas database target berbeda (default: `4`) |
-| `WORKER_LEASE_DURATION` | Tidak | Durasi lease klaim job di tabel `jobs` (default: `30s`) |
-| `WORKER_HEARTBEAT_INTERVAL` | Tidak | Interval heartbeat perpanjangan lease worker (default: `10s`) |
-| `WORKER_POLL_INTERVAL` | Tidak | Interval polling klaim job baru ketika antrean kosong (default: `2s`) |
+| SPA pada Next | Fungsi |
+| --- | --- |
+| `/login`, `/` | Login dan database yang dapat diakses |
+| `/platform/users`, `/platform/groups`, `/platform/groups/{id}` | Administrasi user/grup/member/leader/grant |
+| `/connections` | CRUD/test koneksi oleh admin |
+| `/databases/{id}`, `/databases/{id}/schema-diff` | Viewer dan schema diff |
+| `/databases/{id}/migrations`, `.../new`, `.../{migrationId}` | Draft, validasi dan pengajuan review |
+| `/operation-requests/{id}`, `/jobs/{id}` | Approval, enqueue, progress/attempt/recovery |
+| `/databases/{id}/history`, `/activity` | History committed serta daftar review/job |
 
-## Daftar Route Utama
+API memakai prefix `/api/v1`, cookie session dan envelope `data`/`error`; ID dikirim sebagai string. `GET /api/v1/csrf` menyediakan `data.csrf_token`; mutation JSON mengirim header `X-CSRF-Token`. Login juga membutuhkan CSRF; logout sukses mengembalikan **204 tanpa body**.
 
-| Route | Akses | Fungsi |
-| :--- | :--- | :--- |
-| `GET /`, `GET /login`, `POST /login`, `POST /logout` | Publik / Login | Beranda workspace, halaman login, dan akhir sesi |
-| `GET /admin/users`, `POST /admin/users/*` | Platform Admin | Kelola akun pengguna, password, dan status admin |
-| `GET /admin/groups`, `GET /admin/groups/{id}` | Platform Admin | Kelola grup, anggota grup, dan hak akses database |
-| `GET /databases`, `GET /databases/{id}/edit` | Platform Admin | Daftar koneksi database target, tambah, uji, dan edit koneksi |
-| `GET /databases/{id}` | `View Only` / `View + Edit` | Lihat schema, struktur tabel, dan isi data (read-only) |
-| `GET /databases/{id}/schemas/diff` | `View Only` / `View + Edit` | Pratinjau perbedaan dua schema; tidak membuat draft atau mengeksekusi SQL |
-| `GET /databases/{id}/migrations` | `View Only` / `View + Edit` | Riwayat dan detail versi SQL migration |
-| `GET /databases/{id}/migrations/{version}` | `View Only` / `View + Edit` | Baca detail bukti history M1 (read-only) |
+| Endpoint API | Fungsi |
+| --- | --- |
+| `POST /auth/login`, `GET /auth/me`, `POST /auth/logout` | Autentikasi |
+| `/users`, `/groups`, `/groups/{id}/...` | Administrasi platform |
+| `/connections`, `/connections/{id}`, `POST /connections/{id}/test` | Koneksi; password write-only |
+| `GET /databases`, `GET /databases/{id}/{schemas,tables,table,data,schema-diff}` | Target ber-grant dan viewer |
+| `/databases/{id}/migrations`, `.../{migrationId}`, `POST .../{migrationId}/validate` | Definisi/revisi/validasi |
+| `/databases/{id}/operation-requests`, `/operation-requests/{id}`, `POST .../{id}/approvals` | Review seluruh grup |
+| `POST /operation-requests/{id}/enqueue` | Publish job dengan `Idempotency-Key` stabil |
+| `GET /jobs/{id}`, `GET /jobs/{id}/attempts`, `GET /databases/{id}/jobs` | Job dan attempts; daftar default 25, limit 1–100 |
+| `GET /databases/{id}/history?hide_rollback=true` | History default 50, limit 1–100; cursor opaque |
 
-> **Catatan akses**: Platform Admin mengelola pengguna, grup, dan daftar koneksi database, tetapi tidak otomatis bisa melihat isi database target kecuali akunnya tergabung ke dalam grup yang memiliki akses ke database tersebut. Jika seorang pengguna tergabung di beberapa grup, hak akses tertinggi (`View + Edit` > `View Only`) yang berlaku.
+Gunakan `next_cursor` apa adanya; reset cursor ketika filter berubah. Salinan SQL hanya dibaca oleh actor dengan grant target. API tidak mengembalikan password, token lease, idempotency key atau trace carrier job. Sesi revoked/expired menghasilkan 401; akses target ditolak menghasilkan 403. Jalur HTML legacy tidak dipasang pada runtime M2.
 
-### Cutover M1 → M2
+## Konfigurasi backend
 
-Hentikan semua penulis/eksekutor M1 dan pastikan backup target dapat dipulihkan sebelum cutover. Jalankan dry-run terlebih dahulu; perintah ini tidak mengeksekusi SQL M1:
+| Variabel | Default/ketentuan |
+| --- | --- |
+| `PLATFORM_DATABASE_URL` | Wajib; database metadata platform |
+| `CSRF_AUTH_KEY`, `DATABASE_CREDENTIAL_KEY` | Wajib; masing-masing 64 karakter hex dan berbeda |
+| `PORT`, `APP_ENV` | `8080`, `development`; env juga menerima `test`/`production` |
+| `FRONTEND_ORIGIN` | Development tanpa override menerima localhost/127.0.0.1:3000; isi origin browser saat port/host berbeda |
+| `SECURE_COOKIES` | `false`; wajib `true` di production |
+| `INITIAL_ADMIN_USERNAME`, `INITIAL_ADMIN_PASSWORD` | Bootstrap opsional, isi berpasangan; password minimal 8 karakter |
+| `WORKER_ID` | `<hostname>-<pid>` |
+| `WORKER_CONCURRENCY`, `WORKER_POLL_INTERVAL` | `2`, `1s` |
+| `JOB_LEASE_DURATION`, `JOB_HEARTBEAT_INTERVAL` | `30s`, `10s`; heartbeat harus lebih kecil dari lease |
+| `JOB_MAX_RETRIES` | `3`; hanya kegagalan sementara yang layak retry |
+| `TARGET_EXECUTION_TIMEOUT` | `10m` per attempt |
 
-```sh
+## Pengujian dan bukti
+
+```bash
+# Unit: DSN integration/alias dinonaktifkan secara eksplisit; skip DB di sini wajar.
+make test-unit
+go vet ./...
+go build ./...
+
+# Frontend + guard fixture: lint/format/typecheck/101 tes/build/4 tes Python.
+make frontend-check
+```
+
+Integration memakai **cluster disposable**, terpisah dari database development dan fixture browser. `scripts/setup-test-dbs.sh`/`.ps1` melakukan terminate/drop/recreate database `platform_test`, `target_test`, `target_test_a`, `target_test_b`; baca script sebelum menjalankannya. Gunakan role/password SCRAM fixture dan DSN eksplisit seperti [backend CI](.github/workflows/backend-ci.yml):
+
+```bash
+# Setelah provisioning pada cluster test milik sendiri; ganti port/password fixture.
+export PLATFORM_TEST_DATABASE_URL='postgres://platform_app:FIXTURE_PASSWORD@127.0.0.1:5432/platform_test?sslmode=disable'
+export TEST_PLATFORM_DATABASE_URL="$PLATFORM_TEST_DATABASE_URL"
+export TARGET_TEST_DATABASE_URL='postgres://platform_app:FIXTURE_PASSWORD@127.0.0.1:5432/target_test_a?sslmode=disable'
+export TARGET_TEST_DATABASE_B_URL='postgres://platform_app:FIXTURE_PASSWORD@127.0.0.1:5432/target_test_b?sslmode=disable'
+export BENCHMARK_DATABASE_URL='postgres://platform_app:FIXTURE_PASSWORD@127.0.0.1:5432/target_test?sslmode=disable'
+export MIGRATION_READONLY_TEST_DATABASE_URL="$BENCHMARK_DATABASE_URL"
+export TELEMETRY_TEST_DATABASE_URL="$PLATFORM_TEST_DATABASE_URL"
+make test-integration
+```
+
+`MIGRATION_READONLY_TEST_DATABASE_URL` pada suite ini memakai role writable karena helper menyiapkan fixture dan role read-only sendiri. Jangan menjalankan tes paralel pada metadata target bersama; `test-integration` memakai `-p 1`. CI menolak skip tingkat atas; verifikasi jumlah fail/skip, bukan hanya exit code. Jika mengedit `.templ`, jalankan `make generate` dan sertakan hasil generator; tes biasa tidak memerlukan regenerasi.
+
+Benchmark besar terpisah dari suite compact. `RUN_PERF_BENCHMARK=1` mengaktifkan dataset minimal 1 juta row, full-row UPDATE, batch maksimal 10.000, tiga baseline dan fail/resume. Gunakan URI target disposable tanpa password pada string (misalnya autentikasi melalui `PGPASSFILE`) karena wrapper benchmark masih memiliki backlog redaksi; lihat runbook. Pengujian worker pada benchmark memakai fixture approval/revalidator khusus, sehingga belum membuktikan seluruh workflow HTTP/SPA dengan dataset besar.
+
+## Cutover M1
+
+Hentikan penulis M1 dan siapkan backup target sebelum import. Terapkan schema platform, lalu preview:
+
+```bash
+go run ./cmd/migrate
 go run ./cmd/import-m1 --database-id 12
-```
-
-Tinjau jumlah APPLIED/DRAFT/FAILED dan selesaikan inkonsistensi pada sumber sebelum melanjutkan. Apply memerlukan opt-in eksplisit serta ID akun platform admin:
-
-```sh
+# Setelah laporan ditinjau; actor harus platform admin.
 go run ./cmd/import-m1 --database-id 12 --actor-id 1 --apply
 ```
 
-Import aman diulang. APPLIED menjadi baseline M2 immutable dengan execution ID sintetis deterministik; DRAFT/FAILED menjadi draft M2 dan detail status/error/aktor/timestamp asal tersimpan sebagai provenance. Import tidak mengubah atau menghapus `if3110_platform.migration_history` dan tidak menjalankan ulang SQL M1. Terapkan migrasi platform terlebih dahulu menggunakan `go run ./cmd/migrate`.
+Import default dry-run, idempotent dan tidak menjalankan ulang SQL M1. APPLIED menjadi baseline immutable dengan execution ID deterministik; DRAFT/FAILED menjadi draft dengan provenance. Tabel M1 dipertahankan. Inisialisasi telemetry importer masih perlu diintegrasikan dari branch owner; jangan menganggap semua CLI sudah memiliki konfigurasi logging/tracing yang sama.
 
-### API JSON database (M2-A03)
+## Struktur dan status
 
-Semua route berikut memerlukan sesi; perubahan data memerlukan header `X-CSRF-Token`. Respons memakai envelope `data` atau `error`, dan ID dikirim sebagai string.
+Source utama: `internal/{api,auth,platform,database,definition,approval,jobs,execution,legacy,telemetry,web}`, `cmd/`, `db/migrations/`, `frontend/`, `scripts/`. Template `internal/{ui,platformui,migration}` dan CSS `web/static/` dipertahankan untuk kompatibilitas; folder `internal/app` dan `internal/platformdb` tidak ada.
 
-| Route `/api/v1` | Akses | Fungsi |
-| :--- | :--- | :--- |
-| `GET/POST /connections`, `GET/PATCH/DELETE /connections/{id}` | Platform Admin | Kelola metadata koneksi; password hanya diterima pada request, tidak dikembalikan. `PATCH` mengirim seluruh metadata dan boleh menghilangkan password untuk mempertahankan password lama. |
-| `POST /connections/{id}/test` | Platform Admin | Ping koneksi tersimpan tanpa menjalankan SQL migration. |
-| `GET /databases`, `GET /databases/{id}` | Pengguna dengan grant | Daftar dan detail nama target beserta level akses, tanpa host atau kredensial. |
-| `GET /databases/{id}/schemas`, `/tables?schema=...`, `/table?schema=...&table=...` | `View Only` / `View + Edit` | Jelajahi struktur target. |
-| `GET /databases/{id}/data?schema=...&table=...&page=1` | `View Only` / `View + Edit` | Data read-only, maksimum 50 baris per halaman; null dan nilai terpotong diberi penanda eksplisit. |
-| `GET /databases/{id}/schema-diff?reference_schema=...&target_schema=...` | `View Only` / `View + Edit` | Pratinjau perubahan dan SQL hasil perbandingan; tidak mengeksekusi SQL atau membuat draft. |
+[Audit main terbaru dan backlog per owner](peluru/09-audit-main-2026-11-12.md), [context tahap selanjutnya](peluru/AGENT_CONTEXT.md), serta [runbook runtime/demo](docs/milestone-2/runtime-and-demo.md) memisahkan implementasi, pengujian otomatis, bukti browser dan pekerjaan tersisa. Forward batch masih salah mencatat arah history; bukti browser F10 dan PERF-01 akhir belum lengkap. Bonus CodeQL, k6 dan observability terpusat belum dinyatakan selesai.
 
-### Definisi dan validasi migration M2 (M2-A04/A05)
-
-`GET/POST /api/v1/databases/{id}/migrations` dan `GET/PATCH /api/v1/databases/{id}/migrations/{migrationId}` menyimpan draft M2 di **database platform**, terpisah dari riwayat migration M1 di database target. Pembacaan memerlukan grant target; pembuatan dan revisi memerlukan `View + Edit`. Mutasi tetap memerlukan sesi dan CSRF. Body `POST` berisi `title`, `up_sql`, `down_sql`, `irreversible`, `reason`, `mode` (`NORMAL`/`BATCH`), `batch_plan` (objek JSON untuk BATCH), dan `notes`. Body `PATCH` menambahkan `expected_revision` untuk menolak edit yang stale. Setiap revisi SQL append-only; percobaan eksekusi akan mengunci definisinya secara permanen. Menyimpan draft BATCH **tidak** berarti SQL batch sudah tervalidasi atau dapat dijalankan; validasi dan approval adalah tahap berikutnya.
-
-`POST /api/v1/databases/{id}/migrations/{migrationId}/validate` mengembalikan laporan validasi untuk revisi tersimpan saat ini (`valid`, `errors`, `warnings`, `compatibility_notes`, revision, checksum); laporan dengan temuan tetap berstatus HTTP 200 dan `valid: false`. Pemeriksaan bersifat statis dan tidak menjalankan SQL atau membuktikan kompatibilitas aplikasi; approver tetap harus menilai catatan kompatibilitas. `batch_plan` memakai field `table_schema`, `table_name`, `primary_key_column`, `scope_where`, dan `batch_size`; batch size yang diterima saat ini 1–10.000 dan SQL harus sesuai template UPDATE yang didukung executor.
-
-### Operation request dan approval seluruh grup (M2-A06)
-
-`POST/GET /api/v1/databases/{id}/operation-requests`, `GET /api/v1/operation-requests/{requestId}`, dan `POST /api/v1/operation-requests/{requestId}/approvals` memulai dan meninjau request tanpa menjalankan atau enqueue SQL. Submit body: `migration_id`, `revision`, `direction` (`APPLY`, `ROLLBACK`, `FORWARD`, `RESUME`, `COMPENSATE`), opsional `expected_head`. Laporan validasi harus lolos. Request membekukan detail migration, checksum, target connection revision, policy version, dan satu requirement untuk **setiap** grup target yang memiliki grant; grup tanpa leader membuat submit gagal. Tidak ada auto-approve, termasuk jika pengaju memimpin grup.
-
-Vote body: `migration_revision`, `review_round`, `group_id`, `checksum`; actor hanya diambil dari session. Hanya leader saat ini yang masih menjadi anggota dan grupnya masih memiliki akses target yang dapat menyetujui. Setiap grup perlu vote tersendiri, termasuk beberapa grup dengan leader yang sama; leader view-only boleh menyetujui tanpa memperoleh hak eksekusi. Request `APPROVED` hanya setelah semua requirement disetujui. Perubahan policy, leader, grant, koneksi, revision, atau checksum menandai request `STALE`; ajukan request baru untuk round baru. Persetujuan bukan izin enqueue/execute; planner dan worker tetap harus revalidasi.
-
-### Worker Runtime, Mode Batch, Recovery Runbook, dan Benchmark >1 Detik (`M2-K01`..`M2-K10`)
-
-Eksekusi SQL terhadap database target dilakukan secara asinkron oleh proses worker terpisah (`cmd/worker`) melalui antrean durable PostgreSQL (`jobs` dan `job_attempts`):
-
-```bash
-# 1. Jalankan migrasi schema database platform secara eksplisit
-go run ./cmd/migrate   # atau: make migrate
-
-# 2. Jalankan background execution worker
-go run ./cmd/worker    # atau: make worker
-```
-
-- **Isolasi & Konkurensi per Database Target (`LOCK-01` & `LOCK-02`)**: Klaim job di antrean menerapkan *per-database exclusion* (`FOR UPDATE SKIP LOCKED`) dan worker mengakuisisi *session-level advisory lock* (`pg_try_advisory_lock`) berdasarkan identitas fisik database target (`current_database()` + `inet_server_addr()` + `inet_server_port()`). Dua job pada database target yang sama selalu dieksekusi secara serial, sedangkan job pada database target berbeda berjalan paralel hingga batas `WORKER_CONCURRENCY`.
-- **Mode Biasa (`NORMAL`) vs Mode Batch (`BATCH`)**:
-  - **Mode Biasa**: Seluruh SQL dijalankan atomik dalam satu transaksi database target beserta pencatatan bukti commit pada `if3110_platform.schema_migrations` dan pembaruan *active head* (`if3110_platform.schema_state`).
-  - **Mode Batch**: Membekukan himpunan primary key target di sisi server (`if3110_platform.batch_recovery_rows`) dan memproses perubahan per batch menggunakan *keyset pagination* (`row_id > last_pk ORDER BY row_id ASC LIMIT batch_size`). Setiap batch di-commit secara atomik bersama checkpoint-nya di `if3110_platform.batch_checkpoints`.
-- **Status Job & Pemulihan Gate (`PARTIAL`, `PARTIALLY_REVERTED`, `UNKNOWN`)**:
-  - Jika worker crash setelah commit di DB target tetapi sebelum memperbarui antrean, status `UNKNOWN` direkonsiliasi otomatis oleh `RecoveryExecutor` dari bukti commit di `if3110_platform.schema_migrations` / `batch_checkpoints` tanpa mengeksekusi ulang SQL.
-  - Jika eksekusi batch berhenti di tengah jalan (`PARTIAL`), database target dipasangi *execution gate* yang memblokir migrasi baru sampai dipulihkan melalui `RESUME` (melanjutkan dari checkpoint terakhir), `COMPENSATE` (*reverse batch compensation* dari batch terakhir mundur ke batch pertama), atau `FORWARD`.
-- **Benchmark Dataset >1 Detik (`PERF-01`)**:
-  ```powershell
-  # Menjalankan generator dataset deterministik (>=1.000.000 baris) & benchmark PERF-01
-  ./scripts/run-benchmark.ps1
-  ```
-  Dokumentasi lengkap arsitektur worker, *recovery runbook*, tabel hasil pengukuran benchmark >1 detik (`Baseline 1..3` vs `Mode Batch` vs `Fail+Resume`), contoh JSON log & OpenTelemetry span, serta *failure drills* tersedia di [`docs/milestone-2/worker-and-benchmark-evidence.md`](docs/milestone-2/worker-and-benchmark-evidence.md).
-
-## Pengujian (Testing)
-
-Untuk menjalankan seluruh unit test:
-
-```bash
-go test ./...
-```
-
-Jika ingin mengikutsertakan integration test database PostgreSQL, isi variabel berikut pada `.env` atau environment shell sebelum menjalankan `go test ./...`:
-
-- `PLATFORM_TEST_DATABASE_URL`
-- `TARGET_TEST_DATABASE_URL`
-- `MIGRATION_READONLY_TEST_DATABASE_URL` (opsional, untuk menguji penolakan koneksi read-only saat migrasi)
-
-Jika mengubah file template `.templ`, jalankan generator sebelum build atau test:
-
-```bash
-go run github.com/a-h/templ/cmd/templ@v0.3.960 generate
-```
-
-## Kontributor
-
-| Nama | NIM |
-| :--- | :---: |
+| Kontributor | NIM |
+| --- | --- |
 | Kevin Wirya Valerian | 13524019 |
 | Emilio Justin | 13524043 |
 | Muhammad Aufar Rizqi Kusuma | 13524061 |

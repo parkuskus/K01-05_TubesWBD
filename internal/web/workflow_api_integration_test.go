@@ -314,9 +314,32 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 	request(admin, "PATCH", base+"/migrations/"+failed.ID, map[string]any{"expected_revision": 1, "title": "Replace SQL", "up_sql": "SELECT 2", "down_sql": "SELECT 3", "mode": "NORMAL"}, "", 409)
 	request(viewerID, "POST", base+"/migrations", definition.Input{Title: "Forbidden", UpSQL: "SELECT 1", DownSQL: "SELECT 2", Mode: "NORMAL", BatchPlan: json.RawMessage(`{}`)}, "", 403)
 
+	// A failed immutable version leaves a gap. Its replacement must remain
+	// discoverable by the SPA after rollback, even though it is above head+1.
+	replacement := create("Replacement", "ALTER TABLE "+table+" ADD COLUMN corrected boolean;", "ALTER TABLE "+table+" DROP COLUMN corrected;")
+	applied := run(replacement, contracts.DirectionApply, activeHead.ExecutionID, "", contracts.JobStatusSuccess)
+	run(replacement, contracts.DirectionRollback, applied.ExecutionID, "", contracts.JobStatusSuccess)
+	w = request(admin, "GET", base+"/history", nil, "", 200)
+	var afterRollback struct {
+		Data struct {
+			Origins map[string]contracts.ExecutionID `json:"rollback_origins"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &afterRollback); err != nil {
+		t.Fatal(err)
+	}
+	if afterRollback.Data.Origins[replacement.ID] != applied.ExecutionID {
+		t.Fatalf("replacement forward origin missing after failed version: %s", w.Body.String())
+	}
+	run(replacement, contracts.DirectionForward, activeHead.ExecutionID, applied.ExecutionID, contracts.JobStatusSuccess)
+	activeHead, err = evidence.ActiveHead(ctx, connection.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	insertHistory := func(executionID, migrationID, direction, origin string, at time.Time) {
 		t.Helper()
-		_, err := target.ExecContext(ctx, `INSERT INTO if3110_platform.migration_history_v2(execution_id,job_id,request_id,migration_id,revision_id,version,direction,mode,executed_sql,plan_checksum,actor_id,reverts_execution_id,committed_at) VALUES($1,'paging-job','paging-request',$2,'paging:1',5,$3,'NORMAL','SELECT 1','paging-checksum',$4,$5,$6)`, executionID, migrationID, direction, string(admin), origin, at)
+		_, err := target.ExecContext(ctx, `INSERT INTO if3110_platform.migration_history_v2(execution_id,job_id,request_id,migration_id,revision_id,version,direction,mode,executed_sql,plan_checksum,actor_id,reverts_execution_id,committed_at) VALUES($1,'paging-job','paging-request',$2,'paging:1',$7,$3,'NORMAL','SELECT 1','paging-checksum',$4,$5,$6)`, executionID, migrationID, direction, string(admin), origin, at, activeHead.Version+1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -368,9 +391,9 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 				break
 			}
 		}
-		want := 63
+		want := 66
 		if hide {
-			want = 59
+			want = 60
 		}
 		if len(seen) != want || cursor != "" {
 			t.Fatalf("paging count=%d want=%d; cursor=%q", len(seen), want, cursor)
