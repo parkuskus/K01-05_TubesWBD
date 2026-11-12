@@ -1,4 +1,4 @@
-.PHONY: generate migrate run worker seed-bench test test-unit test-integration setup-test-dbs frontend-install frontend-dev frontend-build frontend-start frontend-check
+.PHONY: generate migrate run worker seed-bench test test-unit test-integration test-scripts setup-test-dbs frontend-install frontend-dev frontend-build frontend-start frontend-check
 
 generate:
 	go run github.com/a-h/templ/cmd/templ@v0.3.960 generate
@@ -23,6 +23,9 @@ test-unit:
 
 test-integration:
 	go test -p 1 -race -count=1 -v ./...
+
+test-scripts:
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_*.py'
 
 setup-test-dbs:
 	bash ./scripts/setup-test-dbs.sh
