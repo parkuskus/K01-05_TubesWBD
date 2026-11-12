@@ -18,37 +18,32 @@ function Resolve-BenchmarkDsn([string]$Explicit) {
     return ""
 }
 
-function Redact-PostgresDsn([string]$Dsn) {
-    if ([string]::IsNullOrWhiteSpace($Dsn)) {
-        return ""
-    }
-    $masked = $Dsn -replace '://([^:/@\s]+):([^@/\s]+)@', '://$1:REDACTED@'
-    $masked = $masked -replace '(?i)(password=)([^\s&;]+)', '$1REDACTED'
-    return $masked
-}
-
 $ResolvedDsn = Resolve-BenchmarkDsn $TargetDsn
 if ([string]::IsNullOrWhiteSpace($ResolvedDsn)) {
     throw "Set -TargetDsn or BENCHMARK_TARGET_DATABASE_URL (or BENCHMARK_DATABASE_URL / TARGET_TEST_DATABASE_URL) to a disposable benchmark target PostgreSQL URL."
 }
 
+# seedbench owns disposable-target validation and DSN parsing/redaction.
+$PreviousTarget = $env:BENCHMARK_TARGET_DATABASE_URL
+$PreviousDatabase = $env:BENCHMARK_DATABASE_URL
+$PreviousPerf = $env:RUN_PERF_BENCHMARK
 try {
-    $uri = [System.Uri]$ResolvedDsn
-    $dbName = $uri.AbsolutePath.TrimStart('/').ToLowerInvariant()
-    if ($dbName -in @("", "platform", "platform_test", "postgres", "template0", "template1")) {
-        throw "Refusing protected/platform database '$dbName' for benchmark execution."
+    $env:BENCHMARK_TARGET_DATABASE_URL = $ResolvedDsn
+    Write-Host "==> [1/2] Calibrating deterministic full-row benchmark dataset (>1s single UPDATE)"
+    & go run ./cmd/seedbench -rows $Rows -mode calibrate
+    if ($LASTEXITCODE -ne 0) {
+        throw "Benchmark calibration failed (exit $LASTEXITCODE)."
     }
-} catch [System.UriFormatException] {
-    # Key-value DSN checked server-side by seedbench
+
+    Write-Host "==> [2/2] Running PERF-01 Single UPDATE vs Mode Batch (<=10k) & Worker benchmark"
+    $env:BENCHMARK_DATABASE_URL = $ResolvedDsn
+    $env:RUN_PERF_BENCHMARK = "1"
+    & go test -v -count=1 -timeout 25m -run TestPerf01BatchVsSingleUpdateBenchmarkIntegration ./internal/execution/...
+    if ($LASTEXITCODE -ne 0) {
+        throw "Benchmark tests failed (exit $LASTEXITCODE)."
+    }
+} finally {
+    $env:BENCHMARK_TARGET_DATABASE_URL = $PreviousTarget
+    $env:BENCHMARK_DATABASE_URL = $PreviousDatabase
+    $env:RUN_PERF_BENCHMARK = $PreviousPerf
 }
-
-$RedactedDsn = Redact-PostgresDsn $ResolvedDsn
-
-Write-Host "==> [1/2] Calibrating deterministic full-row benchmark dataset (>1s single UPDATE) on $RedactedDsn"
-go run ./cmd/seedbench -dsn "$ResolvedDsn" -rows $Rows -mode calibrate
-
-Write-Host "==> [2/2] Running PERF-01 Single UPDATE vs Mode Batch (<=10k) & E2E Worker benchmark on $RedactedDsn"
-$env:BENCHMARK_TARGET_DATABASE_URL = $ResolvedDsn
-$env:BENCHMARK_DATABASE_URL = $ResolvedDsn
-$env:RUN_PERF_BENCHMARK = "1"
-go test -v -count=1 -timeout 25m -run TestPerf01BatchVsSingleUpdateBenchmarkIntegration ./internal/execution/...

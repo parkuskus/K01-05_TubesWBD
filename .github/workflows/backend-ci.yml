@@ -43,6 +43,10 @@ jobs:
       - name: Download Go modules
         run: go mod download
 
+      - name: Test benchmark wrappers and integration log guard
+        shell: pwsh
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
       - name: Install PostgreSQL client tools
         run: |
           sudo apt-get update -y
@@ -86,22 +90,15 @@ jobs:
         run: |
           set -euo pipefail
           set +e
-          go test -p 1 -race -count=1 -v ./db/migrations/... ./internal/... | tee integration-test.log
+          go test -p 1 -race -count=1 -v ./... | tee integration-test.log
           test_status=${PIPESTATUS[0]}
           set -e
           if [ "$test_status" -ne 0 ]; then
             echo "=== Failed or Skipped Tests Summary ==="
-            grep -n -E "(^--- FAIL:|^FAIL\t|^--- SKIP:|panic:)" integration-test.log || true
+            grep -n -E "(^[[:space:]]*--- (FAIL|SKIP):|^FAIL[[:space:]]|panic:)" integration-test.log || true
             exit "$test_status"
           fi
-          if grep -E "^--- SKIP:" integration-test.log; then
-            echo "ERROR: PostgreSQL integration tests produced SKIP annotations! In CI with active database URLs, zero skips are allowed."
-            exit 1
-          fi
-          if grep -Ei -- "set .*DATABASE_URL|DATABASE_URL.*not set" integration-test.log; then
-            echo "ERROR: One or more PostgreSQL integration tests were skipped due to missing DATABASE_URL!"
-            exit 1
-          fi
+          bash scripts/check-integration-log.sh integration-test.log
 
       - name: Build all binaries (cmd/web, cmd/migrate, cmd/worker, cmd/seedbench)
         run: go build ./...

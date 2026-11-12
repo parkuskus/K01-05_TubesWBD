@@ -939,7 +939,9 @@ func (e *BatchExecutor) finalizeBatchUp(
 		string(plan.MigrationID),
 		string(plan.RevisionID),
 		plan.Version,
-		string(contracts.DirectionApply),
+		// RESUME finalizes the frozen origin execution with the recovery job's
+		// direction/actor/SQL snapshot; FORWARD remains a distinct execution.
+		string(plan.Direction),
 		string(contracts.ModeBatch),
 		plan.UpSQL,
 		planChecksum,

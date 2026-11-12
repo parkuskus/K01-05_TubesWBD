@@ -156,7 +156,7 @@ func ReadRollbackOrigins(ctx context.Context, pool sqlRowQueryer, nextVersion in
 		JOIN if3110_platform.migration_history_v2 original
 		  ON original.execution_id=rollback.reverts_execution_id AND original.migration_id=rollback.migration_id
 		WHERE rollback.direction='ROLLBACK' AND rollback.version >= $1
-		  AND original.direction IN ('APPLY','FORWARD') AND original.execution_id<>rollback.execution_id
+		  AND original.direction IN ('APPLY','FORWARD','RESUME') AND original.execution_id<>rollback.execution_id
 		ORDER BY rollback.version ASC,rollback.id DESC LIMIT 1`, nextVersion).Scan(&migrationID, &origin)
 	if errors.Is(err, sql.ErrNoRows) || IsMissingTargetSchemaError(err) {
 		return origins, nil
