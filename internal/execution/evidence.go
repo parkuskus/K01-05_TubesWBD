@@ -141,7 +141,9 @@ func ReadCommitHistoryPage(ctx context.Context, pool sqlQueryer, afterTime time.
 	return events, nil
 }
 
-// ReadRollbackOrigins finds the eligible rollback origin execution ID for nextVersion using the rollback version index.
+// ReadRollbackOrigins finds one rollback candidate at or above nextVersion.
+// Failed immutable versions can leave gaps; the planner still validates whether
+// the candidate may advance the chain. The version index keeps this lookup bounded.
 func ReadRollbackOrigins(ctx context.Context, pool sqlRowQueryer, nextVersion int64) (map[string]contracts.ExecutionID, error) {
 	origins := make(map[string]contracts.ExecutionID)
 	if pool == nil {
@@ -153,9 +155,9 @@ func ReadRollbackOrigins(ctx context.Context, pool sqlRowQueryer, nextVersion in
 		FROM if3110_platform.migration_history_v2 rollback
 		JOIN if3110_platform.migration_history_v2 original
 		  ON original.execution_id=rollback.reverts_execution_id AND original.migration_id=rollback.migration_id
-		WHERE rollback.direction='ROLLBACK' AND rollback.version=$1
+		WHERE rollback.direction='ROLLBACK' AND rollback.version >= $1
 		  AND original.direction IN ('APPLY','FORWARD') AND original.execution_id<>rollback.execution_id
-		ORDER BY rollback.id DESC LIMIT 1`, nextVersion).Scan(&migrationID, &origin)
+		ORDER BY rollback.version ASC,rollback.id DESC LIMIT 1`, nextVersion).Scan(&migrationID, &origin)
 	if errors.Is(err, sql.ErrNoRows) || IsMissingTargetSchemaError(err) {
 		return origins, nil
 	}
