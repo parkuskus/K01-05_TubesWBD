@@ -213,5 +213,7 @@ func TestBatchResumeContinuesFromLastCursorWithoutRepeatingCommittedBatches(t *t
 	if len(engine.history) != 1 {
 		t.Fatalf("expected 1 finalized event in migration_history_v2, got %d", len(engine.history))
 	}
+	if event := engine.history[0]; event.Direction != contracts.DirectionResume || event.ExecutionID != applyPlan.ExecutionID || event.JobID != resumeEnv.Claimed.Job.ID {
+		t.Fatalf("history must retain origin execution and identify the RESUME job: %+v", event)
+	}
 }
-

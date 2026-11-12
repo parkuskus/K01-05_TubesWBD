@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +26,20 @@ import (
 	"if3110.local/db-platform/internal/jobs"
 	"if3110.local/db-platform/internal/platform"
 )
+
+var errWorkflowCompletionLost = errors.New("test: target committed but queue acknowledgement lost")
+
+type workflowCompletionStore struct {
+	*jobs.PostgresJobStore
+	loseNext atomic.Bool
+}
+
+func (s *workflowCompletionStore) CompleteAttempt(ctx context.Context, in jobs.CompleteAttemptInput) (jobs.Job, jobs.JobAttempt, error) {
+	if s.loseNext.Swap(false) {
+		return jobs.Job{}, jobs.JobAttempt{}, errWorkflowCompletionLost
+	}
+	return s.PostgresJobStore.CompleteAttempt(ctx, in)
+}
 
 func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 	ctx := context.Background()
@@ -170,9 +186,11 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 		request(actor, "POST", "/api/v1/auth/login", map[string]string{"username": username, "password": "stage7-password"}, "", 200)
 	}
 	gates := execution.NewPostgresGateStore(db)
+	queue := &workflowCompletionStore{PostgresJobStore: store}
 	pauseBatch := false
 	batchExecutor := execution.NewBatchExecutor(gates, store).WithPauseChecker(func(_ context.Context, _ contracts.JobID, next int) bool { return pauseBatch && next > 1 })
-	worker, err := execution.NewWorker(execution.WorkerConfig{WorkerID: "stage7", Queue: store, ConnProvider: manager, HeadReader: execution.TargetHeadReader{}, Revalidator: approvals, Executor: execution.NewRecoveryExecutor(execution.NewModeDispatchExecutor(execution.NewOrdinaryExecutor(), batchExecutor), gates)})
+	workerConfig := execution.WorkerConfig{WorkerID: "stage7", Queue: queue, ConnProvider: manager, HeadReader: execution.TargetHeadReader{}, Revalidator: approvals, Executor: execution.NewRecoveryExecutor(execution.NewModeDispatchExecutor(execution.NewOrdinaryExecutor(), batchExecutor), gates)}
+	worker, err := execution.NewWorker(workerConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,8 +240,24 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 		if !strings.Contains(duplicate.Body.String(), string(queued.Data.Job.JobID)) {
 			t.Fatal("enqueue was not idempotent")
 		}
-		if processed, err := worker.ProcessOnce(ctx, "stage7"); err != nil || !processed {
-			t.Fatalf("worker: %t %v", processed, err)
+		lostCompletion := queue.loseNext.Load()
+		processed, processErr := worker.ProcessOnce(ctx, "stage7")
+		if lostCompletion {
+			if !processed || !errors.Is(processErr, errWorkflowCompletionLost) {
+				t.Fatalf("expected lost queue acknowledgement: processed=%t err=%v", processed, processErr)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE jobs SET lease_expires_at=NOW()-INTERVAL '1 minute' WHERE id=$1`, queued.Data.Job.JobID); err != nil {
+				t.Fatal(err)
+			}
+			// A new worker must reconcile FINALIZE before checking the changed head.
+			replacement, err := execution.NewWorker(workerConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			processed, processErr = replacement.ProcessOnce(ctx, "stage7-replacement")
+		}
+		if processErr != nil || !processed {
+			t.Fatalf("worker: %t %v", processed, processErr)
 		}
 		w = request(admin, "GET", "/api/v1/jobs/"+string(queued.Data.Job.JobID), nil, "", 200)
 		if err := json.Unmarshal(w.Body.Bytes(), &queued); err != nil || queued.Data.Job.Status != want {
@@ -277,7 +311,7 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 	if _, err := target.ExecContext(ctx, "INSERT INTO "+table+" (id, active) SELECT generate_series(1, 5), false"); err != nil {
 		t.Fatal(err)
 	}
-	batchInput := definition.Input{Title: "Batch", UpSQL: "UPDATE " + table + " SET active=true;", DownSQL: "UPDATE " + table + " SET active=false;", Mode: "BATCH", BatchPlan: json.RawMessage(fmt.Sprintf(`{"table_schema":%q,"table_name":"stage7_items","primary_key_column":"id","scope_where":"","batch_size":2}`, schema))}
+	batchInput := definition.Input{Title: "Batch", UpSQL: "UPDATE " + table + " SET active=NOT active;", DownSQL: "UPDATE " + table + " SET active=false;", Mode: "BATCH", BatchPlan: json.RawMessage(fmt.Sprintf(`{"table_schema":%q,"table_name":"stage7_items","primary_key_column":"id","scope_where":"","batch_size":2}`, schema))}
 	w := request(admin, "POST", base+"/migrations", batchInput, "", 201)
 	var batchBody struct {
 		Data struct {
@@ -304,6 +338,59 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 	activeHead, err := evidence.ActiveHead(ctx, connection.ID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	assertBatchHistory := func(executionID contracts.ExecutionID, jobID contracts.JobID, direction contracts.OperationDirection) {
+		t.Helper()
+		w := request(admin, "GET", base+"/history", nil, "", 200)
+		var body struct {
+			Data struct {
+				Events []struct {
+					ExecutionID contracts.ExecutionID        `json:"execution_id"`
+					JobID       contracts.JobID              `json:"job_id"`
+					Direction   contracts.OperationDirection `json:"direction"`
+					SQL         string                       `json:"executed_sql"`
+				} `json:"events"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		found := 0
+		for _, event := range body.Data.Events {
+			if event.ExecutionID == executionID {
+				found++
+				if event.Direction != direction || event.JobID != jobID || event.SQL != batchInput.UpSQL {
+					t.Fatalf("batch history = %+v, want direction=%s job=%s with original SQL", event, direction, jobID)
+				}
+			}
+		}
+		if found != 1 {
+			t.Fatalf("history entries for %s = %d, want 1", executionID, found)
+		}
+	}
+	assertBatchHistory(partial.ExecutionID, resumed.JobID, contracts.DirectionResume)
+	run(batchBody.Data.Migration, contracts.DirectionRollback, activeHead.ExecutionID, "", contracts.JobStatusSuccess)
+	origins, err := evidence.RollbackOrigins(ctx, connection.ID, batchBody.Data.Migration.Version)
+	if err != nil || origins[batchBody.Data.Migration.ID] != partial.ExecutionID {
+		t.Fatalf("resumed batch lost forward origin: %v, %v", origins, err)
+	}
+	// Forward can also stop partway; RESUME must retain its frozen execution.
+	pauseBatch = true
+	forwardPartial := run(batchBody.Data.Migration, contracts.DirectionForward, e5.ExecutionID, partial.ExecutionID, contracts.JobStatusPartial)
+	pauseBatch = false
+	forwardResumed := run(batchBody.Data.Migration, contracts.DirectionResume, e5.ExecutionID, forwardPartial.ExecutionID, contracts.JobStatusSuccess)
+	assertBatchHistory(forwardPartial.ExecutionID, forwardResumed.JobID, contracts.DirectionResume)
+	run(batchBody.Data.Migration, contracts.DirectionRollback, forwardPartial.ExecutionID, "", contracts.JobStatusSuccess)
+	// Lose the queue acknowledgement after a full FORWARD commit, then reclaim.
+	queue.loseNext.Store(true)
+	forward := run(batchBody.Data.Migration, contracts.DirectionForward, e5.ExecutionID, forwardPartial.ExecutionID, contracts.JobStatusSuccess)
+	assertBatchHistory(forward.ExecutionID, forward.JobID, contracts.DirectionForward)
+	if err := target.QueryRowContext(ctx, "SELECT count(*) FROM "+table+" WHERE active").Scan(&changed); err != nil || changed != 5 {
+		t.Fatalf("forward/recovery repeated non-idempotent batch SQL: changed=%d err=%v", changed, err)
+	}
+	activeHead, err = evidence.ActiveHead(ctx, connection.ID)
+	if err != nil || activeHead.ExecutionID != forward.ExecutionID || activeHead.UnresolvedReason != "" {
+		t.Fatalf("head after forward/recovery = %+v, %v", activeHead, err)
 	}
 	failed := create("Failed", "ALTER TABLE "+table+" ADD COLUMN active boolean;", "SELECT 1;")
 	run(failed, contracts.DirectionApply, activeHead.ExecutionID, "", contracts.JobStatusFailed)
@@ -391,7 +478,7 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 				break
 			}
 		}
-		want := 66
+		want := 70
 		if hide {
 			want = 60
 		}
