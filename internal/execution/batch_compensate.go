@@ -43,7 +43,10 @@ func BuildBatchCompensateSQL(downSQL string, cfg contracts.BatchConfig) (string,
 		return "", ErrInvalidBatchUpdateSQL
 	}
 
-	masked := maskLiteralsAndComments(trimmed)
+	masked, err := maskSQLLiteralsAndComments(trimmed)
+	if err != nil {
+		return "", err
+	}
 	if strings.Contains(masked, ";") {
 		return "", ErrInvalidBatchUpdateSQL
 	}

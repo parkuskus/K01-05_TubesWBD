@@ -51,7 +51,10 @@ func ValidateScopeWhere(whereClause string) error {
 		return nil
 	}
 
-	stripped := stripLiteralsAndComments(trimmed)
+	stripped, err := maskSQLLiteralsAndComments(trimmed)
+	if err != nil {
+		return ErrForbiddenBatchScope
+	}
 	if strings.Contains(stripped, ";") {
 		return ErrForbiddenBatchScope
 	}
@@ -343,4 +346,3 @@ func readBatchScopeInTx(
 	rec.CreatedAt = rec.CreatedAt.UTC()
 	return rec, true, nil
 }
-
