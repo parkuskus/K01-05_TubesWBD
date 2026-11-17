@@ -6,6 +6,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { useAuth } from "@/components/auth-provider";
 import { OperationBadge } from "@/components/migration-ui";
+import { DatabaseJobs } from "@/components/database-jobs";
 import { ResourceError, SelectField } from "@/components/resource-ui";
 import { buttonStyles } from "@/components/ui/button";
 import { EmptyState, LoadingState } from "@/components/ui/primitives";
@@ -63,7 +64,13 @@ export function ActivityWorkspace() {
             ))}
           </SelectField>
           {valid ? (
-            <OperationInbox key={selected} id={selected} />
+            <div key={selected} className="min-w-0 space-y-10">
+              <DatabaseJobs id={selected} />
+              <section aria-label="Pengajuan review" className="min-w-0 space-y-5">
+                <h2 className="text-lg font-semibold">Pengajuan review</h2>
+                <OperationInbox id={selected} />
+              </section>
+            </div>
           ) : (
             <EmptyState
               title="Database tidak tersedia"
