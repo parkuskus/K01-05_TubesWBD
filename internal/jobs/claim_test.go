@@ -393,104 +393,108 @@ func TestClaimSkipsGatedDatabaseExceptRecoveryJobs(t *testing.T) {
 }
 
 func TestClaimReclaimsUnknownJobWhileBlockingOtherJobsOnDatabase(t *testing.T) {
-	backingDB := &fakeJobsDB{
-		gates:     make(map[string]string),
-		gateJobs:  make(map[string]string),
-		gateExecs: make(map[string]string),
-	}
-	sqlDB := sql.OpenDB(fakeJobsConnector{db: backingDB})
-	t.Cleanup(func() { _ = sqlDB.Close() })
+	for _, commitError := range []string{"COMMIT_UNKNOWN", "BATCH_FINALIZE_COMMIT_UNKNOWN", "COMMIT_OUTCOME_UNKNOWN"} {
+		t.Run(commitError, func(t *testing.T) {
+			backingDB := &fakeJobsDB{
+				gates:     make(map[string]string),
+				gateJobs:  make(map[string]string),
+				gateExecs: make(map[string]string),
+			}
+			sqlDB := sql.OpenDB(fakeJobsConnector{db: backingDB})
+			t.Cleanup(func() { _ = sqlDB.Close() })
 
-	now := time.Date(2026, 11, 4, 16, 30, 0, 0, time.UTC)
-	seq := 0
-	store := NewPostgresJobStore(sqlDB).
-		WithClock(func() time.Time { return now }).
-		WithIDGenerator(func(prefix string) (string, error) {
-			seq++
-			return fmt.Sprintf("%s-%03d", prefix, seq), nil
+			now := time.Date(2026, 11, 4, 16, 30, 0, 0, time.UTC)
+			seq := 0
+			store := NewPostgresJobStore(sqlDB).
+				WithClock(func() time.Time { return now }).
+				WithIDGenerator(func(prefix string) (string, error) {
+					seq++
+					return fmt.Sprintf("%s-%03d", prefix, seq), nil
+				})
+
+			ctx := context.Background()
+
+			job1, err := store.Publish(ctx, PublishInput{
+				Plan:           planForDatabase("req-unk-1", "exec-unk-1", "db-unk"),
+				IdempotencyKey: "idem-unk-1",
+				MaxRetries:     1,
+			})
+			if err != nil {
+				t.Fatalf("Publish job1: %v", err)
+			}
+			now = now.Add(1 * time.Millisecond)
+			_, err = store.Publish(ctx, PublishInput{
+				Plan:           planForDatabase("req-unk-2", "exec-unk-2", "db-unk"),
+				IdempotencyKey: "idem-unk-2",
+				MaxRetries:     1,
+			})
+			if err != nil {
+				t.Fatalf("Publish job2: %v", err)
+			}
+
+			c1, err := store.ClaimNextDue(ctx, "worker-1", 30*time.Second)
+			if err != nil || c1.Job.ID != job1.ID {
+				t.Fatalf("ClaimNextDue job1 = %+v, %v", c1, err)
+			}
+
+			// Simulate ambiguous commit failure: UNKNOWN gate set for job1, job1 transitioned to UNKNOWN.
+			backingDB.mu.Lock()
+			backingDB.gates["db-unk"] = string(contracts.GateReasonUnknown)
+			backingDB.gateJobs["db-unk"] = string(job1.ID)
+			backingDB.gateExecs["db-unk"] = string(job1.ExecutionID)
+			backingDB.mu.Unlock()
+
+			unkJob, unkAtt, err := store.CompleteAttempt(ctx, CompleteAttemptInput{
+				JobID:         c1.Job.ID,
+				AttemptID:     c1.Attempt.ID,
+				LeaseToken:    c1.Job.LeaseToken,
+				JobStatus:     contracts.JobStatusUnknown,
+				AttemptStatus: contracts.AttemptStatusUnknown,
+				ErrorCode:     commitError,
+				ErrorMessage:  "connection dropped during commit",
+			})
+			if err != nil {
+				t.Fatalf("CompleteAttempt(UNKNOWN): %v", err)
+			}
+			if unkJob.Status != contracts.JobStatusUnknown || unkAtt.Status != contracts.AttemptStatusUnknown {
+				t.Fatalf("unexpected UNKNOWN state: job=%+v att=%+v", unkJob, unkAtt)
+			}
+
+			// ClaimNextDue must reclaim job1 (which owns the UNKNOWN gate) to reconcile its commit proof,
+			// and must NOT claim job2!
+			c2, err := store.ClaimNextDue(ctx, "worker-2", 30*time.Second)
+			if err != nil {
+				t.Fatalf("ClaimNextDue to reconcile UNKNOWN job1: %v", err)
+			}
+			if c2.Job.ID != job1.ID || c2.Attempt.AttemptNo != 2 || c2.Job.RetryCount != 1 {
+				t.Fatalf("reclaimed job=%s attemptNo=%d retryCount=%d; want %s, 2, 1", c2.Job.ID, c2.Attempt.AttemptNo, c2.Job.RetryCount, job1.ID)
+			}
+
+			// Even if retryCount == maxRetries (1 == 1), a transient error while trying to reconcile an unresolved
+			// UNKNOWN gate must keep the job in UNKNOWN status with backoff rather than marking it FAILED!
+			retriedUnk, _, err := store.ScheduleRetry(ctx, ScheduleRetryInput{
+				JobID:               c2.Job.ID,
+				AttemptID:           c2.Attempt.ID,
+				LeaseToken:          c2.Job.LeaseToken,
+				AttemptStatus:       contracts.AttemptStatusFailed,
+				ErrorCode:           "RECONCILE_TRANSIENT_ERROR",
+				ErrorMessage:        "target db restarting",
+				BaseBackoff:         1 * time.Second,
+				MaxBackoff:          10 * time.Second,
+				DisableRandomJitter: true,
+			})
+			if err != nil {
+				t.Fatalf("ScheduleRetry on unresolved UNKNOWN job: %v", err)
+			}
+			if retriedUnk.Status != contracts.JobStatusUnknown || retriedUnk.CompletedAt != nil || retriedUnk.LastErrorCode != "COMMIT_OUTCOME_UNKNOWN" {
+				t.Fatalf("expected unresolved UNKNOWN job to stay UNKNOWN on transient reconcile failure, got %+v", retriedUnk)
+			}
+
+			// Before backoff elapses, job2 is still blocked by job1's UNKNOWN gate!
+			if _, err := store.ClaimNextDue(ctx, "worker-2", 30*time.Second); !errors.Is(err, ErrNoJobAvailable) {
+				t.Fatalf("ClaimNextDue while job1 is in UNKNOWN backoff = %v, want ErrNoJobAvailable (job2 must stay blocked)", err)
+			}
 		})
-
-	ctx := context.Background()
-
-	job1, err := store.Publish(ctx, PublishInput{
-		Plan:           planForDatabase("req-unk-1", "exec-unk-1", "db-unk"),
-		IdempotencyKey: "idem-unk-1",
-		MaxRetries:     1,
-	})
-	if err != nil {
-		t.Fatalf("Publish job1: %v", err)
-	}
-	now = now.Add(1 * time.Millisecond)
-	_, err = store.Publish(ctx, PublishInput{
-		Plan:           planForDatabase("req-unk-2", "exec-unk-2", "db-unk"),
-		IdempotencyKey: "idem-unk-2",
-		MaxRetries:     1,
-	})
-	if err != nil {
-		t.Fatalf("Publish job2: %v", err)
-	}
-
-	c1, err := store.ClaimNextDue(ctx, "worker-1", 30*time.Second)
-	if err != nil || c1.Job.ID != job1.ID {
-		t.Fatalf("ClaimNextDue job1 = %+v, %v", c1, err)
-	}
-
-	// Simulate ambiguous commit failure: UNKNOWN gate set for job1, job1 transitioned to UNKNOWN.
-	backingDB.mu.Lock()
-	backingDB.gates["db-unk"] = string(contracts.GateReasonUnknown)
-	backingDB.gateJobs["db-unk"] = string(job1.ID)
-	backingDB.gateExecs["db-unk"] = string(job1.ExecutionID)
-	backingDB.mu.Unlock()
-
-	unkJob, unkAtt, err := store.CompleteAttempt(ctx, CompleteAttemptInput{
-		JobID:         c1.Job.ID,
-		AttemptID:     c1.Attempt.ID,
-		LeaseToken:    c1.Job.LeaseToken,
-		JobStatus:     contracts.JobStatusUnknown,
-		AttemptStatus: contracts.AttemptStatusUnknown,
-		ErrorCode:     "COMMIT_OUTCOME_UNKNOWN",
-		ErrorMessage:  "connection dropped during commit",
-	})
-	if err != nil {
-		t.Fatalf("CompleteAttempt(UNKNOWN): %v", err)
-	}
-	if unkJob.Status != contracts.JobStatusUnknown || unkAtt.Status != contracts.AttemptStatusUnknown {
-		t.Fatalf("unexpected UNKNOWN state: job=%+v att=%+v", unkJob, unkAtt)
-	}
-
-	// ClaimNextDue must reclaim job1 (which owns the UNKNOWN gate) to reconcile its commit proof,
-	// and must NOT claim job2!
-	c2, err := store.ClaimNextDue(ctx, "worker-2", 30*time.Second)
-	if err != nil {
-		t.Fatalf("ClaimNextDue to reconcile UNKNOWN job1: %v", err)
-	}
-	if c2.Job.ID != job1.ID || c2.Attempt.AttemptNo != 2 || c2.Job.RetryCount != 1 {
-		t.Fatalf("reclaimed job=%s attemptNo=%d retryCount=%d; want %s, 2, 1", c2.Job.ID, c2.Attempt.AttemptNo, c2.Job.RetryCount, job1.ID)
-	}
-
-	// Even if retryCount == maxRetries (1 == 1), a transient error while trying to reconcile an unresolved
-	// UNKNOWN gate must keep the job in UNKNOWN status with backoff rather than marking it FAILED!
-	retriedUnk, _, err := store.ScheduleRetry(ctx, ScheduleRetryInput{
-		JobID:               c2.Job.ID,
-		AttemptID:           c2.Attempt.ID,
-		LeaseToken:          c2.Job.LeaseToken,
-		AttemptStatus:       contracts.AttemptStatusFailed,
-		ErrorCode:           "RECONCILE_TRANSIENT_ERROR",
-		ErrorMessage:        "target db restarting",
-		BaseBackoff:         1 * time.Second,
-		MaxBackoff:          10 * time.Second,
-		DisableRandomJitter: true,
-	})
-	if err != nil {
-		t.Fatalf("ScheduleRetry on unresolved UNKNOWN job: %v", err)
-	}
-	if retriedUnk.Status != contracts.JobStatusUnknown || retriedUnk.CompletedAt != nil {
-		t.Fatalf("expected unresolved UNKNOWN job to stay UNKNOWN on transient reconcile failure, got %+v", retriedUnk)
-	}
-
-	// Before backoff elapses, job2 is still blocked by job1's UNKNOWN gate!
-	if _, err := store.ClaimNextDue(ctx, "worker-2", 30*time.Second); !errors.Is(err, ErrNoJobAvailable) {
-		t.Fatalf("ClaimNextDue while job1 is in UNKNOWN backoff = %v, want ErrNoJobAvailable (job2 must stay blocked)", err)
 	}
 }
 

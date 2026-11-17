@@ -100,7 +100,10 @@ func BuildScopedBatchUpdateSQL(upSQL string, cfg contracts.BatchConfig) (string,
 		return "", ErrInvalidBatchUpdateSQL
 	}
 
-	masked := maskLiteralsAndComments(trimmed)
+	masked, err := maskSQLLiteralsAndComments(trimmed)
+	if err != nil {
+		return "", err
+	}
 	if strings.Contains(masked, ";") {
 		return "", ErrInvalidBatchUpdateSQL
 	}
@@ -128,7 +131,10 @@ func BuildScopedBatchUpdateSQL(upSQL string, cfg contracts.BatchConfig) (string,
 }
 
 func batchUpdateTargetMatches(sql string, cfg contracts.BatchConfig) bool {
-	masked := maskLiteralsAndComments(strings.TrimSpace(sql))
+	masked, err := maskSQLLiteralsAndComments(strings.TrimSpace(sql))
+	if err != nil {
+		return false
+	}
 	i := 0
 	first, quoted, ok := readBatchSQLIdentifier(masked, &i)
 	if !ok || quoted || first != "update" {
@@ -205,58 +211,6 @@ func skipBatchSQLWhitespace(sql string, i *int) {
 		}
 		*i += size
 	}
-}
-
-// maskLiteralsAndComments replaces string literals and comments with spaces of
-// identical byte length so byte offsets in the masked string match the original SQL.
-func maskLiteralsAndComments(s string) string {
-	buf := []byte(s)
-	n := len(buf)
-	for i := 0; i < n; {
-		if i+1 < n && buf[i] == '-' && buf[i+1] == '-' {
-			for i < n && buf[i] != '\n' {
-				buf[i] = ' '
-				i++
-			}
-			continue
-		}
-		if i+1 < n && buf[i] == '/' && buf[i+1] == '*' {
-			buf[i] = ' '
-			buf[i+1] = ' '
-			i += 2
-			for i+1 < n && !(buf[i] == '*' && buf[i+1] == '/') {
-				buf[i] = ' '
-				i++
-			}
-			if i+1 < n {
-				buf[i] = ' '
-				buf[i+1] = ' '
-				i += 2
-			}
-			continue
-		}
-		if buf[i] == '\'' {
-			buf[i] = ' '
-			i++
-			for i < n {
-				if buf[i] == '\'' {
-					buf[i] = ' '
-					if i+1 < n && buf[i+1] == '\'' {
-						buf[i+1] = ' '
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				buf[i] = ' '
-				i++
-			}
-			continue
-		}
-		i++
-	}
-	return string(buf)
 }
 
 func findTopLevelWhereIndex(stripped string) int {

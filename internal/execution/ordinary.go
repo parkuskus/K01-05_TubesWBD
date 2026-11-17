@@ -482,7 +482,7 @@ func resolveRollbackTargetHead(
 }
 
 // ValidateUserSQL rejects empty SQL, manual transaction control statements
-// (BEGIN, START TRANSACTION, COMMIT, ROLLBACK, SAVEPOINT), and any reference
+// (including ABORT and PREPARE TRANSACTION), and any reference
 // to the internal if3110_platform schema outside quoted string literals and comments.
 func ValidateUserSQL(sqlText string) error {
 	trimmed := strings.TrimSpace(sqlText)
@@ -490,7 +490,10 @@ func ValidateUserSQL(sqlText string) error {
 		return contracts.ErrInvalidExecutionPlan
 	}
 
-	stripped := stripLiteralsAndComments(trimmed)
+	stripped, err := maskSQLLiteralsAndComments(trimmed)
+	if err != nil {
+		return err
+	}
 	lowerStripped := strings.ToLower(stripped)
 	if strings.Contains(lowerStripped, "if3110_platform") {
 		return ErrForbiddenInternalSchema
@@ -502,8 +505,12 @@ func ValidateUserSQL(sqlText string) error {
 			continue
 		}
 		switch tokens[0] {
-		case "begin", "commit", "rollback", "savepoint":
+		case "begin", "commit", "rollback", "abort", "savepoint":
 			return ErrForbiddenManualTxControl
+		case "prepare":
+			if len(tokens) >= 2 && tokens[1] == "transaction" {
+				return ErrForbiddenManualTxControl
+			}
 		case "start":
 			if len(tokens) >= 2 && tokens[1] == "transaction" {
 				return ErrForbiddenManualTxControl
@@ -519,55 +526,6 @@ func ValidateUserSQL(sqlText string) error {
 		}
 	}
 	return nil
-}
-
-func stripLiteralsAndComments(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	n := len(s)
-	for i := 0; i < n; {
-		// Line comment --
-		if i+1 < n && s[i] == '-' && s[i+1] == '-' {
-			i += 2
-			for i < n && s[i] != '\n' {
-				i++
-			}
-			b.WriteByte(' ')
-			continue
-		}
-		// Block comment /* ... */
-		if i+1 < n && s[i] == '/' && s[i+1] == '*' {
-			i += 2
-			for i+1 < n && !(s[i] == '*' && s[i+1] == '/') {
-				i++
-			}
-			if i+1 < n {
-				i += 2
-			}
-			b.WriteByte(' ')
-			continue
-		}
-		// Single-quoted string literal '...'
-		if s[i] == '\'' {
-			i++
-			for i < n {
-				if s[i] == '\'' {
-					if i+1 < n && s[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			b.WriteByte(' ')
-			continue
-		}
-		b.WriteByte(s[i])
-		i++
-	}
-	return b.String()
 }
 
 func tokenizeWords(s string) []string {
@@ -604,4 +562,3 @@ func SanitizeExecutionError(err error) string {
 	}
 	return msg
 }
-

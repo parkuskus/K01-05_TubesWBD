@@ -572,7 +572,10 @@ func (s *PostgresJobStore) ScheduleRetry(
 	)
 
 	unresolvedUnknown := attemptStatus == contracts.AttemptStatusUnknown
-	if !unresolvedUnknown && current.LastErrorCode == "COMMIT_OUTCOME_UNKNOWN" {
+	if !unresolvedUnknown {
+		// The gate is authoritative. Executors can report COMMIT_UNKNOWN or
+		// BATCH_*_COMMIT_UNKNOWN, so an outage must not make their unresolved
+		// commit terminal merely because the stored error label differs.
 		hasGates, err := executionGatesTableExists(ctx, tx)
 		if err != nil {
 			return Job{}, JobAttempt{}, err
@@ -594,7 +597,7 @@ func (s *PostgresJobStore) ScheduleRetry(
 				return Job{}, JobAttempt{}, fmt.Errorf("check unknown gate for job %s: %w", trimmedJobID, err)
 			}
 		} else {
-			unresolvedUnknown = true
+			unresolvedUnknown = current.LastErrorCode == "COMMIT_OUTCOME_UNKNOWN"
 		}
 	}
 
