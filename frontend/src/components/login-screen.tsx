@@ -57,6 +57,8 @@ export function LoginScreen() {
         setMessage("Username atau password salah.");
       } else if (error instanceof ApiError && error.code === "CSRF_INVALID") {
         setMessage("Sesi formulir berakhir. Silakan coba masuk kembali.");
+      } else if (error instanceof ApiError && error.status === 429) {
+        setMessage("Terlalu banyak percobaan masuk. Tunggu sebentar lalu coba lagi.");
       } else if (error instanceof ApiError && error.status === 422) {
         const fieldErrors: Record<string, string> = {};
         for (const field of ["username", "password"]) {
