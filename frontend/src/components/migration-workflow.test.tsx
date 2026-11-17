@@ -104,6 +104,7 @@ const job: Job = {
 type Handler = (path: string, init: RequestInit) => Response | Promise<Response>;
 function transport(handler: Handler, level = 2) {
   const fetcher = vi.fn((path: string, init: RequestInit) => {
+    if (path.includes("/jobs?")) return Promise.resolve(data({ jobs: [], next_cursor: null }));
     if (path === "/api/v1/databases/1")
       return Promise.resolve(
         Response.json({ data: { database: { id: "1", name: "Inventory", level } } }),
@@ -159,6 +160,16 @@ it("shows saved definitions and links to a new draft and the correct revision", 
   expect(screen.getByRole("link", { name: "Buat migration" }).getAttribute("href")).toBe(
     "/databases/1/migrations/new",
   );
+});
+
+it("recovers from a rejected history cursor while preserving Hide rollback", async () => {
+  historyTest = true;
+  params = new URLSearchParams({ hide_rollback: "true", cursor: "invalid" });
+  transport(() => errorResponse(400, "INVALID_REQUEST"));
+  mount(<HistoryWorkspace id="1" />);
+  await screen.findByRole("alert");
+  await userEvent.click(screen.getByRole("button", { name: "Halaman pertama" }));
+  expect(push).toHaveBeenCalledWith("/databases/1/history?hide_rollback=true", { scroll: false });
 });
 
 it("blocks new draft creation for view-only users without loading migrations", async () => {

@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"if3110.local/db-platform/internal/auth"
@@ -37,6 +40,7 @@ type authHandler struct {
 	sessions      Sessions
 	me            http.Handler
 	logout        http.Handler
+	loginGuard    *loginGuard
 }
 
 type sessionUser struct {
@@ -49,7 +53,7 @@ func NewAuthHandler(config AuthConfig) (http.Handler, error) {
 	if config.Authenticator == nil || config.Sessions == nil {
 		return nil, errors.New("auth API requires authentication and session services")
 	}
-	h := &authHandler{authenticator: config.Authenticator, sessions: config.Sessions}
+	h := &authHandler{authenticator: config.Authenticator, sessions: config.Sessions, loginGuard: newLoginGuard()}
 	h.me = h.sessions.RequireSessionWithError(http.HandlerFunc(h.currentSession), h.sessionError)
 	h.logout = h.sessions.RequireSessionWithError(http.HandlerFunc(h.endSession), h.sessionError)
 	return h, nil
@@ -139,8 +143,19 @@ func (h *authHandler) login(w http.ResponseWriter, r *http.Request) {
 		}{Error: errorDetail{Code: "VALIDATION_FAILED", Message: "Periksa isian login.", FieldErrors: fields}, RequestID: w.Header().Get("X-Request-ID")})
 		return
 	}
+	finish, retry := h.loginGuard.begin(input.Username)
+	if finish == nil {
+		seconds := int((retry + time.Second - 1) / time.Second)
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, seconds)))
+		slog.WarnContext(r.Context(), "auth.login.result", "status", "BLOCKED", "error_code", "LOGIN_RATE_LIMITED")
+		WriteError(w, http.StatusTooManyRequests, "LOGIN_RATE_LIMITED", "Terlalu banyak percobaan masuk. Tunggu sebentar lalu coba lagi.")
+		return
+	}
+	success := false
+	defer func() { finish(success) }()
 	proof, err := h.authenticator.AuthenticateForSession(r.Context(), input.Username, input.Password)
 	if errors.Is(err, auth.ErrInvalidCredentials) {
+		slog.WarnContext(r.Context(), "auth.login.result", "status", "FAILED", "error_code", "INVALID_CREDENTIALS")
 		WriteError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Username atau password salah.")
 		return
 	}
@@ -158,6 +173,7 @@ func (h *authHandler) login(w http.ResponseWriter, r *http.Request) {
 		h.sessionError(w, r, err)
 		return
 	}
+	success = true
 	writeSession(w, identity)
 }
 

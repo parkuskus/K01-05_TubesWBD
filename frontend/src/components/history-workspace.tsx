@@ -111,11 +111,6 @@ function HistoryList({ id }: { id: string }) {
             </ol>
           )}
           <div className="flex flex-wrap gap-3">
-            {cursor && (
-              <Button variant="secondary" onClick={() => navigate(hide)}>
-                Halaman pertama
-              </Button>
-            )}
             {history.data.next_cursor && (
               <Button variant="secondary" onClick={() => navigate(hide, history.data.next_cursor!)}>
                 Halaman berikutnya
@@ -130,6 +125,11 @@ function HistoryList({ id }: { id: string }) {
             </Button>
           </div>
         </>
+      )}
+      {cursor && (
+        <Button variant="secondary" onClick={() => navigate(hide)}>
+          Halaman pertama
+        </Button>
       )}
       <Link
         href={`/activity?database=${resourceID(id)}`}

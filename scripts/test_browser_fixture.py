@@ -45,6 +45,15 @@ class BrowserFixtureGuards(unittest.TestCase):
             fixture.seed(args)
         admin.call.assert_called_once_with("GET", "/users")
 
+    def test_extra_history_is_bounded_before_connecting(self):
+        for count in [-1, 101]:
+            args = SimpleNamespace(origin="http://localhost:3000", target_database="f10_workflow_test",
+                                   failure_database="f10_failure_test", confirm_disposable=True,
+                                   target_port=5432, extra_history=count)
+            with self.subTest(count=count), patch.object(fixture, "Session") as session, self.assertRaises(ValueError):
+                fixture.seed(args)
+            session.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

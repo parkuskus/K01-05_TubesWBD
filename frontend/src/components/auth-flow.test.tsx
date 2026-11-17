@@ -22,6 +22,7 @@ let currentAccount = account;
 let authenticated = false;
 let unavailable = false;
 let rejectedLogin = false;
+let throttledLogin = false;
 let calls: { path: string; init: RequestInit }[] = [];
 
 beforeEach(() => {
@@ -30,6 +31,7 @@ beforeEach(() => {
   authenticated = false;
   unavailable = false;
   rejectedLogin = false;
+  throttledLogin = false;
   calls = [];
   currentAccount = account;
   vi.stubGlobal(
@@ -39,6 +41,11 @@ beforeEach(() => {
       if (unavailable) throw new TypeError("offline");
       if (path.endsWith("/csrf")) return Response.json({ data: { csrf_token: "test-csrf" } });
       if (path.endsWith("/auth/login")) {
+        if (throttledLogin)
+          return Response.json(
+            { error: { code: "LOGIN_RATE_LIMITED", message: "private-dsn" } },
+            { status: 429 },
+          );
         if (rejectedLogin)
           return Response.json(
             { error: { code: "INVALID_CREDENTIALS", message: "private-dsn" } },
@@ -165,6 +172,23 @@ it("keeps failed login on the form, clears the password and hides raw backend er
   await user.click(screen.getByRole("button", { name: "Masuk" }));
   expect((await screen.findByRole("alert")).textContent).toBe("Username atau password salah.");
   expect(password.value).toBe("");
+  expect(screen.queryByText("private-dsn")).toBeNull();
+  expect(navigation.replace).not.toHaveBeenCalled();
+});
+
+it("explains throttling without retrying login or retaining the password", async () => {
+  throttledLogin = true;
+  renderAuth(<LoginScreen />);
+  const user = userEvent.setup();
+  await user.type(await screen.findByRole("textbox", { name: "Username" }), "Emilio");
+  const password = screen.getByLabelText("Password", { exact: true }) as HTMLInputElement;
+  await user.type(password, "synthetic-password");
+  await user.click(screen.getByRole("button", { name: "Masuk" }));
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Terlalu banyak percobaan masuk",
+  );
+  expect(password.value).toBe("");
+  expect(calls.filter((call) => call.path.endsWith("/auth/login"))).toHaveLength(1);
   expect(screen.queryByText("private-dsn")).toBeNull();
   expect(navigation.replace).not.toHaveBeenCalled();
 });

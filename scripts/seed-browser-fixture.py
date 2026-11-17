@@ -104,6 +104,9 @@ def seed(args):
         raise ValueError("pass --confirm-disposable only for a fresh test stack")
     if not 1 <= args.target_port <= 65535:
         raise ValueError("invalid fixture target port")
+    extra_history = getattr(args, "extra_history", 0)
+    if not 0 <= extra_history <= 100:
+        raise ValueError("extra history must be between 0 and 100")
     admin = Session(origin, os.environ.get("F10_ADMIN_USER", "F10Admin"), required("F10_ADMIN_PASSWORD"))
     users = admin.call("GET", "/users")["users"]
     if len(users) != 1 or admin.call("GET", "/groups")["groups"] or admin.call("GET", "/connections")["connections"]:
@@ -145,6 +148,12 @@ INSERT INTO public.f10_items(id,label,email,payload) SELECT n,repeat('Long label
     final = operation(admin, leaders, db, third, "APPLY", forwarded["execution_id"])
     if any(job["status"] != "SUCCESS" for job in [applied, rolled, forwarded, final]):
         raise RuntimeError("fixture linear workflow failed")
+    linear_history = [job["execution_id"] for job in [first, applied, rolled, forwarded, final]]
+    for index in range(extra_history):
+        paging = definition(admin, db, f"F10 paging {index + 1:03d}", "SELECT 1;", "SELECT 1;")
+        final = operation(admin, leaders, db, paging, "APPLY", final["execution_id"])
+        if final["status"] != "SUCCESS":
+            raise RuntimeError("fixture pagination migration failed")
     pending = definition(admin, db, "F10 browser review and asynchronous monitor",
                          "UPDATE public.f10_items SET active=true; SELECT pg_sleep(8);",
                          "UPDATE public.f10_items SET active=false;")
@@ -159,7 +168,8 @@ INSERT INTO public.f10_items(id,label,email,payload) SELECT n,repeat('Long label
     manifest = {"origin": origin, "users": identities, "database_id": db,
                 "failure_database_id": connections[1], "failed_job_id": failed["job_id"],
                 "review_id": review["id"], "review_migration_id": pending["id"],
-                "history": [j["execution_id"] for j in [first, applied, rolled, forwarded, final]]}
+                "history": linear_history,
+                "active_head": final["execution_id"], "extra_history": extra_history}
     Path(args.output).write_text(json.dumps(manifest, indent=2) + "\n")
     print(json.dumps(manifest, indent=2))
 
@@ -168,6 +178,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--origin", required=True)
     parser.add_argument("--target-port", type=int, required=True)
+    parser.add_argument("--extra-history", type=int, default=0, help="additional API/worker jobs for browser pagination, max 100")
     parser.add_argument("--target-database", required=True)
     parser.add_argument("--failure-database", required=True)
     parser.add_argument("--output", required=True)

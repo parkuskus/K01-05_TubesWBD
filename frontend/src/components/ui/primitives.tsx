@@ -132,46 +132,7 @@ export function TextField({
   );
 }
 
-export function SqlField({
-  id,
-  label,
-  hint,
-  error,
-  className,
-  ...props
-}: ComponentProps<"textarea"> & { id: string; label: string; hint?: string; error?: string }) {
-  const description = error || hint;
-  return (
-    <div className="grid min-w-0 gap-2">
-      <label htmlFor={id} className="text-sm font-medium">
-        {label}
-      </label>
-      <textarea
-        {...props}
-        id={id}
-        wrap="off"
-        spellCheck={false}
-        autoCapitalize="off"
-        autoCorrect="off"
-        aria-invalid={error ? true : undefined}
-        aria-describedby={description ? `${id}-description` : undefined}
-        className={cx(
-          "min-h-40 w-full min-w-0 resize-y overflow-auto rounded-md border bg-ground p-4 font-mono text-base leading-7 text-ink sm:text-sm",
-          error ? "border-danger" : "border-control-border",
-          className,
-        )}
-      />
-      {description && (
-        <p
-          id={`${id}-description`}
-          className={cx("text-xs leading-relaxed", error ? "text-danger" : "text-ink-secondary")}
-        >
-          {description}
-        </p>
-      )}
-    </div>
-  );
-}
+export { SqlField } from "./sql-field";
 
 export function EmptyState({
   title,

@@ -115,6 +115,21 @@ export type JobAttempt = {
   started_at: string;
   finished_at: string | null;
 };
+export type JobSummary = Pick<
+  Job,
+  | "job_id"
+  | "request_id"
+  | "execution_id"
+  | "database_id"
+  | "direction"
+  | "mode"
+  | "status"
+  | "committed_batches"
+  | "committed_rows"
+  | "total_scope_rows"
+  | "created_at"
+>;
+export type JobsPage = { jobs: JobSummary[]; next_cursor: string | null };
 export type HistoryEvent = {
   execution_id: string;
   job_id: string;
@@ -357,6 +372,12 @@ export function migrationApi(api: ApiClient) {
       ).job,
     job: async (id: string, signal?: AbortSignal) =>
       (await resource<{ job: Job }>(api, `/jobs/${resourceID(id)}`, signal)).job,
+    jobs: (id: string, status: string, cursor: string, signal?: AbortSignal) =>
+      resource<JobsPage>(
+        api,
+        `${database(id)}/jobs?${new URLSearchParams({ limit: "25", ...(status ? { status } : {}), ...(cursor ? { cursor } : {}) })}`,
+        signal,
+      ),
     attempts: (id: string, signal?: AbortSignal) =>
       resource<{ attempts: JobAttempt[] }>(api, `/jobs/${resourceID(id)}/attempts`, signal),
     history: (id: string, hide: boolean, cursor: string, signal?: AbortSignal) =>
