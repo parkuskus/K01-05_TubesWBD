@@ -450,6 +450,56 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A failed up execution can be forwarded using its immutable revision,
+	// after its external dependency is repaired. Every retry gets fresh review.
+	retryTable := pgx.Identifier{schema, "stage2_retry_items"}.Sanitize()
+	dependency := pgx.Identifier{schema, "stage2_dependency"}.Sanitize()
+	retry := create("Retry after failure", "CREATE TABLE "+retryTable+" AS SELECT id FROM "+dependency+";", "DROP TABLE "+retryTable+";")
+	retryFailed := run(retry, contracts.DirectionApply, activeHead.ExecutionID, "", contracts.JobStatusFailed)
+	w = request(viewerID, "GET", base+"/history?hide_rollback=true", nil, "", 200)
+	var failedOrigins struct {
+		Data struct {
+			Origins map[string]contracts.ExecutionID `json:"failed_forward_origins"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &failedOrigins); err != nil || failedOrigins.Data.Origins[retry.ID] != retryFailed.ExecutionID {
+		t.Fatalf("failed origin not exposed: %s", w.Body.String())
+	}
+	if _, err := target.ExecContext(ctx, "CREATE TABLE "+dependency+"(id bigint); INSERT INTO "+dependency+" VALUES(1);"); err != nil {
+		t.Fatal(err)
+	}
+	retried := run(retry, contracts.DirectionForward, activeHead.ExecutionID, retryFailed.ExecutionID, contracts.JobStatusSuccess)
+	if retried.ExecutionID == retryFailed.ExecutionID {
+		t.Fatal("manual forward reused the failed execution")
+	}
+	run(retry, contracts.DirectionRollback, retried.ExecutionID, "", contracts.JobStatusSuccess)
+	w = request(viewerID, "GET", base+"/history?hide_rollback=true", nil, "", 200)
+	var retryHistory struct {
+		Data struct {
+			Events []struct {
+				ExecutionID contracts.ExecutionID `json:"execution_id"`
+				Status      contracts.JobStatus   `json:"status"`
+				SQL         string                `json:"executed_sql"`
+			} `json:"events"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &retryHistory); err != nil {
+		t.Fatal(err)
+	}
+	foundFailure := false
+	for _, event := range retryHistory.Data.Events {
+		if event.ExecutionID == retried.ExecutionID {
+			t.Fatal("successful retry was not hidden with its rollback")
+		}
+		if event.ExecutionID == retryFailed.ExecutionID && event.Status == contracts.JobStatusFailed && event.SQL == retry.UpSQL {
+			foundFailure = true
+		}
+	}
+	if !foundFailure {
+		t.Fatal("forward or rollback overwrote failed SQL history")
+	}
+	request(admin, "PATCH", base+"/migrations/"+retry.ID, map[string]any{"expected_revision": 1, "title": "Changed SQL", "up_sql": "SELECT 2", "down_sql": "SELECT 3", "mode": "NORMAL"}, "", 409)
+
 	baselineRecords := map[bool]map[string]bool{}
 	for _, hide := range []bool{false, true} {
 		w := request(viewerID, "GET", fmt.Sprintf("%s/history?hide_rollback=%t", base, hide), nil, "", 200)

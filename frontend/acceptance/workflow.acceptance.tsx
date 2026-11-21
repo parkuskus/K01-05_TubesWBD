@@ -40,11 +40,26 @@ const fixture = manifest<{
 const recovery = manifest<Record<"resume" | "compensate" | "corrective", RecoveryCase>>(
   "F10_ACCEPTANCE_RECOVERY_FIXTURE",
 );
+const failedForward = manifest<{
+  origin: string;
+  database_id: string;
+  migration_id: string;
+  failed_job_id: string;
+  failed_execution_id: string;
+  baseline_head: string;
+}>("F10_ACCEPTANCE_FORWARD_FIXTURE");
 const numericID = (value: unknown) => typeof value === "string" && /^[1-9]\d{0,18}$/.test(value);
 const opaqueID = (value: unknown) =>
   typeof value === "string" && /^[a-zA-Z0-9_:-]{1,128}$/.test(value);
 if (
   fixture.origin !== origin ||
+  failedForward.origin !== origin ||
+  ![failedForward.database_id, failedForward.migration_id].every(numericID) ||
+  ![
+    failedForward.failed_job_id,
+    failedForward.failed_execution_id,
+    failedForward.baseline_head,
+  ].every(opaqueID) ||
   ![fixture.database_id, fixture.review_id, fixture.review_migration_id].every(numericID) ||
   Object.entries(fixture.users).some(
     ([name, id]) => !["F10Editor", "F10Viewer", "F10NoGrant"].includes(name) || !numericID(id),
@@ -125,7 +140,7 @@ async function review(
   await user.click(screen.getByRole("button", { name: "Ajukan review" }));
   return route("operation-requests");
 }
-async function approveAndExecute(id: string) {
+async function approveAndExecute(id: string, status: "SUCCESS" | "FAILED" = "SUCCESS") {
   const { request } = await session.call<{
     request: { requirements: { leader_user_id: string; group_name: string }[] };
   }>("GET", `/operation-requests/${id}`);
@@ -150,9 +165,9 @@ async function approveAndExecute(id: string) {
   const jobID = await route("jobs");
   mount(<JobWorkspace id={jobID} />);
   // No manual refresh: the actual monitor must reach terminal success itself.
-  await screen.findByText("Berhasil", {}, { timeout: 45000 });
+  await screen.findByText(status === "SUCCESS" ? "Berhasil" : "Gagal", {}, { timeout: 45000 });
   const { job } = await session.call<{ job: Job }>("GET", `/jobs/${jobID}`);
-  expect(job.status).toBe("SUCCESS");
+  expect(job.status).toBe(status);
   return job;
 }
 async function values(database: string) {
@@ -278,4 +293,76 @@ it("rejects unsafe compensation and submits a new reviewed corrective migration 
     `/jobs/${item.recovery_job_id}/attempts`,
   );
   expect(attempts.some((attempt) => attempt.error_code === "UNSAFE_BATCH_COMPENSATION")).toBe(true);
+});
+
+it("reviews a failed Forward with unchanged SQL, preserves failed history after rollback, and applies a replacement", async () => {
+  const db = failedForward.database_id;
+  const initial = await session.call<HistoryPage>("GET", `/databases/${db}/history`);
+  const failure = initial.events.find(
+    (event) => event.execution_id === failedForward.failed_execution_id,
+  )!;
+  expect(failure.status).toBe("FAILED");
+  expect(initial.failed_forward_origins?.[failedForward.migration_id]).toBe(failure.execution_id);
+  mount(<MigrationEditor id={db} migrationId={failedForward.migration_id} />);
+  await screen.findByRole("link", { name: "buat migration pengganti" });
+  expect((screen.getByLabelText("SQL up asli") as HTMLTextAreaElement).readOnly).toBe(true);
+  const forwardRequest = await review(db, failedForward.migration_id, "Forward");
+  const { request } = await session.call<{ request: { origin_execution_id: string } }>(
+    "GET",
+    `/operation-requests/${forwardRequest}`,
+  );
+  expect(request.origin_execution_id).toBe(failure.execution_id);
+  const forwarded = await approveAndExecute(forwardRequest);
+  expect(forwarded.execution_id).not.toBe(failure.execution_id);
+  const all = await session.call<HistoryPage>("GET", `/databases/${db}/history`);
+  expect(
+    all.events.find((event) => event.execution_id === forwarded.execution_id)!.executed_sql,
+  ).toBe(failure.executed_sql);
+  expect(all.events.find((event) => event.execution_id === failure.execution_id)).toEqual(failure);
+  await approveAndExecute(await review(db, failedForward.migration_id, "Rollback"));
+  const hidden = await session.call<HistoryPage>(
+    "GET",
+    `/databases/${db}/history?hide_rollback=true`,
+  );
+  expect(hidden.active_head.execution_id).toBe(failedForward.baseline_head);
+  expect(hidden.events.some((event) => event.execution_id === forwarded.execution_id)).toBe(false);
+  expect(hidden.events.find((event) => event.execution_id === failure.execution_id)).toEqual(
+    failure,
+  );
+  await approveAndExecute(await review(db, failedForward.migration_id, "Forward"));
+
+  async function save(title: string, up: string, down: string) {
+    mount(<MigrationEditor id={db} />);
+    await user.type(await screen.findByLabelText("Judul migration"), title);
+    await user.type(screen.getByLabelText("SQL up"), up);
+    await user.type(screen.getByLabelText("SQL down"), down);
+    await user.click(screen.getByRole("button", { name: "Simpan draft" }));
+    await waitFor(() => expect(replace).toHaveBeenCalled());
+    return String(replace.mock.calls.at(-1)![0]).split("/").at(-1)!;
+  }
+  const bad = await save(
+    "F10 failed migration for replacement",
+    "ALTER TABLE public.f10_missing_replacement ADD COLUMN value int;",
+    "SELECT 1;",
+  );
+  const failed = await approveAndExecute(await review(db, bad, "Apply"), "FAILED");
+  const oldHead = await head(db);
+  const replacement = await save(
+    "F10 reviewed replacement",
+    "ALTER TABLE public.f10_forward_items ADD COLUMN repaired boolean;",
+    "ALTER TABLE public.f10_forward_items DROP COLUMN repaired;",
+  );
+  const applied = await approveAndExecute(await review(db, replacement, "Apply"));
+  expect((await head(db)).execution_id).toBe(applied.execution_id);
+  expect((await head(db)).version).toBeGreaterThan(oldHead.version + 1);
+  const final = await session.call<HistoryPage>(
+    "GET",
+    `/databases/${db}/history?hide_rollback=true`,
+  );
+  expect(final.events.find((event) => event.execution_id === failed.execution_id)!.status).toBe(
+    "FAILED",
+  );
+  expect(final.events.find((event) => event.execution_id === failure.execution_id)).toEqual(
+    failure,
+  );
 });

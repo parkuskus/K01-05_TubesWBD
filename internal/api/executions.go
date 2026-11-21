@@ -19,6 +19,7 @@ import (
 
 type ExecutionJobs interface {
 	contracts.AttemptHistoryReader
+	FailedForwardOrigins(context.Context, contracts.DatabaseID, int64, contracts.ExecutionID) (map[string]contracts.ExecutionID, error)
 	GetByID(context.Context, contracts.JobID) (jobs.Job, error)
 	ListJobAttempts(context.Context, contracts.JobID) ([]contracts.JobAttemptSummary, error)
 	ListDatabaseJobsPage(context.Context, contracts.DatabaseID, time.Time, contracts.JobID, int) ([]contracts.JobSummary, error)
@@ -311,6 +312,14 @@ func (h *executionHandler) history(w http.ResponseWriter, r *http.Request, id co
 		h.fail(w, err)
 		return
 	}
+	failedOrigins := make(map[string]contracts.ExecutionID)
+	if head.UnresolvedReason == "" {
+		failedOrigins, err = h.jobs.FailedForwardOrigins(r.Context(), id, head.Version, "")
+		if err != nil {
+			h.fail(w, err)
+			return
+		}
+	}
 	attempts, err := h.jobs.ListAttemptHistoryPage(r.Context(), id, cursor.EventTime, cursor.RecordID, limit+1, hide)
 	if err != nil {
 		h.fail(w, err)
@@ -387,17 +396,18 @@ func (h *executionHandler) history(w http.ResponseWriter, r *http.Request, id co
 		next = &token
 	}
 	writeData(w, struct {
-		Events          []historyJSON                    `json:"events"`
-		NextCursor      *string                          `json:"next_cursor"`
-		ActiveHead      any                              `json:"active_head"`
-		RollbackOrigins map[string]contracts.ExecutionID `json:"rollback_origins"`
+		Events               []historyJSON                    `json:"events"`
+		NextCursor           *string                          `json:"next_cursor"`
+		ActiveHead           any                              `json:"active_head"`
+		RollbackOrigins      map[string]contracts.ExecutionID `json:"rollback_origins"`
+		FailedForwardOrigins map[string]contracts.ExecutionID `json:"failed_forward_origins"`
 	}{out, next, struct {
 		ExecutionID           contracts.ExecutionID `json:"execution_id"`
 		MigrationID           contracts.MigrationID `json:"migration_id"`
 		Version               int64                 `json:"version"`
 		UnresolvedExecutionID contracts.ExecutionID `json:"unresolved_execution_id,omitempty"`
 		UnresolvedReason      contracts.GateReason  `json:"unresolved_reason"`
-	}{head.ExecutionID, head.MigrationID, head.Version, head.UnresolvedExecutionID, head.UnresolvedReason}, origins})
+	}{head.ExecutionID, head.MigrationID, head.Version, head.UnresolvedExecutionID, head.UnresolvedReason}, origins, failedOrigins})
 }
 
 func (h *executionHandler) fail(w http.ResponseWriter, err error) {

@@ -121,6 +121,7 @@ type ExecutionPlan struct {
 	IsIrreversible           bool
 	IrreversibleReason       string
 	OriginExecutionID        ExecutionID
+	ForwardAfterFailure      bool
 	Batch                    BatchConfig
 	PlanChecksum             string
 }
@@ -151,6 +152,11 @@ func (p ExecutionPlan) ComputeChecksum() string {
 		strings.TrimSpace(p.Batch.ScopeWhere),
 		p.Batch.BatchSize,
 	)
+	// Preserve checksums of existing plans; only the new failed-forward case
+	// adds a marker so its origin must also be revalidated by the worker.
+	if p.ForwardAfterFailure {
+		payload += "\x00forward_after_failure=true"
+	}
 	sum := sha256.Sum256([]byte(payload))
 	return hex.EncodeToString(sum[:])
 }
@@ -170,6 +176,9 @@ func (p ExecutionPlan) Validate() error {
 		return ErrInvalidExecutionPlan
 	}
 	if !p.Direction.IsValid() || !p.Mode.IsValid() {
+		return ErrInvalidExecutionPlan
+	}
+	if p.ForwardAfterFailure && (p.Direction != DirectionForward || strings.TrimSpace(string(p.OriginExecutionID)) == "") {
 		return ErrInvalidExecutionPlan
 	}
 

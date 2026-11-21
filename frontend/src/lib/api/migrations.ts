@@ -170,6 +170,7 @@ export type HistoryPage = {
     unresolved_reason: string;
   };
   rollback_origins: Record<string, string>;
+  failed_forward_origins?: Record<string, string>;
 };
 
 export type DefinitionDTO = {

@@ -283,3 +283,34 @@ func (s *PostgresJobStore) ListDatabaseJobsPageFiltered(
 func (s *PostgresJobStore) ListDatabaseJobsPage(ctx context.Context, databaseID contracts.DatabaseID, beforeTime time.Time, beforeID contracts.JobID, limit int) ([]contracts.JobSummary, error) {
 	return s.ListDatabaseJobsPageFiltered(ctx, databaseID, "", beforeTime, beforeID, limit)
 }
+
+// FailedForwardOrigins returns the latest terminal failed up execution of each
+// locked revision, with no committed progress. Excluding the current execution
+// lets the worker recheck the same origin after its new job has been claimed.
+func (s *PostgresJobStore) FailedForwardOrigins(ctx context.Context, databaseID contracts.DatabaseID, headVersion int64, excludeExecutionID contracts.ExecutionID) (map[string]contracts.ExecutionID, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT migration_id, execution_id FROM (
+		SELECT DISTINCT ON (d.id) d.id::text AS migration_id, d.current_revision, d.version,
+			j.execution_id, j.status, j.direction, j.completed_at, j.committed_batches, j.committed_rows,
+			j.plan_payload->>'RevisionID' AS revision_id, j.plan_payload->>'Version' AS plan_version
+		FROM migration_definitions d JOIN jobs j ON j.database_id=d.database_id::text
+			AND j.plan_payload->>'MigrationID'=d.id::text
+		WHERE d.database_id=$1 AND d.state='LOCKED' AND d.version>$2 AND j.execution_id<>$3
+		ORDER BY d.id, j.created_at DESC, j.id DESC
+	) latest WHERE status='FAILED' AND completed_at IS NOT NULL AND direction IN ('APPLY','FORWARD')
+		AND committed_batches=0 AND committed_rows=0 AND revision_id=migration_id || ':' || current_revision::text AND plan_version=version::text`,
+		string(databaseID), headVersion, string(excludeExecutionID))
+	if err != nil {
+		return nil, fmt.Errorf("read failed forward origins: %w", err)
+	}
+	defer rows.Close()
+	origins := make(map[string]contracts.ExecutionID)
+	for rows.Next() {
+		var migrationID string
+		var executionID contracts.ExecutionID
+		if err := rows.Scan(&migrationID, &executionID); err != nil {
+			return nil, err
+		}
+		origins[migrationID] = executionID
+	}
+	return origins, rows.Err()
+}

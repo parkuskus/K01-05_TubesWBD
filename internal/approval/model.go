@@ -32,23 +32,24 @@ type Requirement struct {
 }
 
 type Request struct {
-	ID                 contracts.OperationRequestID `json:"id"`
-	JobID              contracts.JobID              `json:"job_id,omitempty"`
-	DatabaseID         contracts.DatabaseID         `json:"database_id"`
-	MigrationID        contracts.MigrationID        `json:"migration_id"`
-	Revision           int                          `json:"revision"`
-	Direction          contracts.OperationDirection `json:"direction"`
-	ExpectedHead       contracts.ExecutionID        `json:"expected_head"`
-	OriginExecutionID  contracts.ExecutionID        `json:"origin_execution_id,omitempty"`
-	ConnectionRevision int64                        `json:"connection_revision"`
-	PolicyVersion      int64                        `json:"policy_version"`
-	RevisionChecksum   string                       `json:"-"`
-	Checksum           string                       `json:"checksum"`
-	Status             string                       `json:"status"`
-	Round              int                          `json:"review_round"`
-	CreatedBy          contracts.UserID             `json:"created_by"`
+	ID                    contracts.OperationRequestID `json:"id"`
+	JobID                 contracts.JobID              `json:"job_id,omitempty"`
+	DatabaseID            contracts.DatabaseID         `json:"database_id"`
+	MigrationID           contracts.MigrationID        `json:"migration_id"`
+	Revision              int                          `json:"revision"`
+	Direction             contracts.OperationDirection `json:"direction"`
+	ExpectedHead          contracts.ExecutionID        `json:"expected_head"`
+	OriginExecutionID     contracts.ExecutionID        `json:"origin_execution_id,omitempty"`
+	ConnectionRevision    int64                        `json:"connection_revision"`
+	PolicyVersion         int64                        `json:"policy_version"`
+	RevisionChecksum      string                       `json:"-"`
+	Checksum              string                       `json:"checksum"`
+	Status                string                       `json:"status"`
+	Round                 int                          `json:"review_round"`
+	CreatedBy             contracts.UserID             `json:"created_by"`
 	CreatedAt             time.Time                    `json:"created_at"`
 	Migration             definition.Definition        `json:"migration"`
 	Requirements          []Requirement                `json:"requirements"`
 	AllowedAfterFailedGap bool                         `json:"-"`
+	AllowedFailedForward  bool                         `json:"-"`
 }

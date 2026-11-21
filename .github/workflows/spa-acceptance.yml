@@ -71,6 +71,7 @@ jobs:
           CREATE DATABASE f10_resume_test OWNER platform_app;
           CREATE DATABASE f10_compensate_test OWNER platform_app;
           CREATE DATABASE f10_corrective_test OWNER platform_app;
+          CREATE DATABASE f10_forward_test OWNER platform_app;
           SQL
           csrf_key=$(openssl rand -hex 32)
           credential_key=$(openssl rand -hex 32)
@@ -115,11 +116,15 @@ jobs:
           python3 scripts/seed-recovery-fixture.py \
             --origin "$F10_ACCEPTANCE_ORIGIN" --target-port 5432 \
             --output "$RUNNER_TEMP/f10-runtime/recovery.json" --confirm-disposable
+          python3 scripts/seed-forward-fixture.py \
+            --origin "$F10_ACCEPTANCE_ORIGIN" --target-port 5432 \
+            --output "$RUNNER_TEMP/f10-runtime/forward.json" --confirm-disposable
 
       - name: Run live component and API acceptance
         run: |
           export F10_ACCEPTANCE_FIXTURE="$RUNNER_TEMP/f10-runtime/fixture.json"
           export F10_ACCEPTANCE_RECOVERY_FIXTURE="$RUNNER_TEMP/f10-runtime/recovery.json"
+          export F10_ACCEPTANCE_FORWARD_FIXTURE="$RUNNER_TEMP/f10-runtime/forward.json"
           npm --prefix frontend run test:acceptance -- \
             --reporter=default --reporter=json \
             --outputFile="$RUNNER_TEMP/f10-runtime/acceptance.json"
@@ -133,6 +138,7 @@ jobs:
             ${{ runner.temp }}/f10-runtime/acceptance.json
             ${{ runner.temp }}/f10-runtime/fixture.json
             ${{ runner.temp }}/f10-runtime/recovery.json
+            ${{ runner.temp }}/f10-runtime/forward.json
           if-no-files-found: warn
           retention-days: 14
 

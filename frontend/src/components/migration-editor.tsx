@@ -135,7 +135,11 @@ function EditorForm({
     staleTime: 0,
   });
   const head = history.data?.active_head;
-  const origin = definition ? history.data?.rollback_origins[definition.id] : undefined;
+  const failedOrigin = definition
+    ? history.data?.failed_forward_origins?.[definition.id]
+    : undefined;
+  const origin =
+    failedOrigin ?? (definition ? history.data?.rollback_origins[definition.id] : undefined);
   const correctiveOrigin =
     (head?.unresolved_reason === "PARTIAL" || head?.unresolved_reason === "PARTIALLY_REVERTED") &&
     head.unresolved_execution_id
@@ -188,6 +192,16 @@ function EditorForm({
       {definition?.ever_executed && (
         <p className="rounded-md bg-warning-surface p-4 text-sm leading-6 text-warning">
           Migration ini pernah dieksekusi. Perbaikan SQL harus dibuat sebagai migration baru.
+        </p>
+      )}
+      {failedOrigin && (
+        <p className="rounded-md border border-line p-4 text-sm leading-6 [overflow-wrap:anywhere] text-ink-secondary">
+          Eksekusi {failedOrigin} gagal. Ajukan Forward untuk mencoba SQL asli dengan approval baru,
+          atau{" "}
+          <Link href={`${base}/new`} className="text-accent underline">
+            buat migration pengganti
+          </Link>{" "}
+          jika SQL perlu diperbaiki.
         </p>
       )}
       {!editable && definition ? (

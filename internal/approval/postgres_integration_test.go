@@ -677,7 +677,10 @@ func TestPostgresReplacementMigrationAfterFailedLockedVersionAndCorrectiveRecove
 
 	// Create v1 (d1) and v2 (d2). While d1 is still DRAFT, planning d2 on top of head v0 must fail with ErrHeadMismatch.
 	d1 := f.createDefinition(t)
-	d2 := f.createDefinition(t)
+	d2, err := f.definitions.Create(ctx, f.users[0], f.databaseID, definition.Input{Title: "Batch intermediate", UpSQL: "UPDATE public.items SET value=value+1;", DownSQL: "UPDATE public.items SET value=value-1;", Mode: "BATCH", BatchPlan: []byte(`{"table_schema":"public","table_name":"items","primary_key_column":"id","scope_where":"","batch_size":2}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	req2, err := f.service.Submit(ctx, f.users[0], f.databaseID, d2.ID, d2.Revision, contracts.DirectionApply, "")
 	if err != nil {
 		t.Fatalf("submit d2: %v", err)
@@ -690,9 +693,34 @@ func TestPostgresReplacementMigrationAfterFailedLockedVersionAndCorrectiveRecove
 		t.Fatalf("plan d2 while d1 is still DRAFT = %v, want ErrHeadMismatch", err)
 	}
 
-	// Now mark d1 as LOCKED (attempted & failed, so head remains at v0). Planning d2 now succeeds!
-	if err := f.definitions.MarkAttempted(ctx, d1.ID, d1.Revision); err != nil {
-		t.Fatalf("MarkAttempted d1: %v", err)
+	req1, err := f.service.Submit(ctx, f.users[0], f.databaseID, d1.ID, d1.Revision, contracts.DirectionApply, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req1, err = f.service.Approve(ctx, f.users[1], req1.ID, d1.Revision, req1.Round, f.groups[0], req1.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Use an approved durable job and a real completion, representing a known
+	// pre-SQL failure; this fixture does not invent executed SQL or target proof.
+	plan1, err := f.service.Plan(ctx, f.users[0], req1.ID, approvalEvidence{}, "exec-d1-failed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := jobs.NewPostgresJobStore(f.db)
+	if _, err := store.Publish(ctx, jobs.PublishInput{Plan: plan1, IdempotencyKey: "fixture-failed"}); err != nil {
+		t.Fatal(err)
+	}
+	// Publishing locks d1, but a queued definition is not failed-gap evidence.
+	if _, err := f.service.Plan(ctx, f.users[0], req2.ID, approvalEvidence{}, "exec-d2-locked"); !errors.Is(err, contracts.ErrHeadMismatch) {
+		t.Fatalf("pending locked gap accepted: %v", err)
+	}
+	claimed, err := store.ClaimNextDue(ctx, "fixture-worker", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.CompleteAttempt(ctx, jobs.CompleteAttemptInput{JobID: claimed.Job.ID, AttemptID: claimed.Attempt.ID, LeaseToken: claimed.Job.LeaseToken, JobStatus: contracts.JobStatusFailed, AttemptStatus: contracts.AttemptStatusFailed, ErrorCode: "STALE_CONNECTION_REVISION"}); err != nil {
+		t.Fatal(err)
 	}
 	plan2, err := f.service.Plan(ctx, f.users[0], req2.ID, approvalEvidence{}, "exec-d2-ok")
 	if err != nil || plan2.Version != 2 {
@@ -700,11 +728,18 @@ func TestPostgresReplacementMigrationAfterFailedLockedVersionAndCorrectiveRecove
 	}
 
 	// Also verify corrective migration d3 when d2 is LOCKED and left a PARTIALLY_REVERTED gate.
-	if err := f.definitions.MarkAttempted(ctx, d2.ID, d2.Revision); err != nil {
-		t.Fatalf("MarkAttempted d2: %v", err)
+	if _, err := store.Publish(ctx, jobs.PublishInput{Plan: plan2, IdempotencyKey: "fixture-partial"}); err != nil {
+		t.Fatal(err)
+	}
+	partialClaim, err := store.ClaimNextDue(ctx, "fixture-worker", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.CompleteAttempt(ctx, jobs.CompleteAttemptInput{JobID: partialClaim.Job.ID, AttemptID: partialClaim.Attempt.ID, LeaseToken: partialClaim.Job.LeaseToken, JobStatus: contracts.JobStatusPartial, AttemptStatus: contracts.AttemptStatusCommitted, CommittedBatches: 1, CommittedRows: 2}); err != nil {
+		t.Fatal(err)
 	}
 	d3 := f.createDefinition(t)
-	req3, err := f.service.SubmitWithOrigin(ctx, f.users[0], f.databaseID, d3.ID, d3.Revision, contracts.DirectionApply, "", "exec-d2-partial")
+	req3, err := f.service.SubmitWithOrigin(ctx, f.users[0], f.databaseID, d3.ID, d3.Revision, contracts.DirectionApply, "", "exec-d2-ok")
 	if err != nil {
 		t.Fatalf("submit corrective d3: %v", err)
 	}
@@ -713,14 +748,118 @@ func TestPostgresReplacementMigrationAfterFailedLockedVersionAndCorrectiveRecove
 		t.Fatalf("approve corrective d3: %v", err)
 	}
 	gatedHead := contracts.ActiveHeadState{
-		UnresolvedExecutionID: "exec-d2-partial",
+		UnresolvedExecutionID: "exec-d2-ok",
 		UnresolvedReason:      contracts.GateReasonPartiallyReverted,
 	}
 	plan3, err := f.service.Plan(ctx, f.users[0], req3.ID, approvalEvidence{head: gatedHead}, "exec-d3-corrective")
-	if err != nil || plan3.Version != 3 || plan3.OriginExecutionID != "exec-d2-partial" {
+	if err != nil || plan3.Version != 3 || plan3.OriginExecutionID != "exec-d2-ok" {
 		t.Fatalf("plan corrective d3 = %+v, %v", plan3, err)
 	}
 	if err := f.service.Revalidate(ctx, plan3, gatedHead); err != nil {
 		t.Fatalf("revalidate corrective d3 under gate: %v", err)
+	}
+}
+
+func TestPostgresFailedForwardRequiresFreshApprovalAndTerminalOrigin(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.grant(t, f.groups[0], f.users[0], f.users[1], contracts.AccessViewEdit)
+	ctx := context.Background()
+	d := f.createDefinition(t)
+	req, err := f.service.Submit(ctx, f.users[0], f.databaseID, d.ID, d.Revision, contracts.DirectionApply, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err = f.service.Approve(ctx, f.users[1], req.ID, d.Revision, req.Round, f.groups[0], req.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := f.service.Plan(ctx, f.users[0], req.ID, approvalEvidence{}, "failed-up")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := jobs.NewPostgresJobStore(f.db)
+	original, err := store.Publish(ctx, jobs.PublishInput{Plan: plan, IdempotencyKey: "initial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := store.ClaimNextDue(ctx, "fixture-worker", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = store.CompleteAttempt(ctx, jobs.CompleteAttemptInput{JobID: claim.Job.ID, AttemptID: claim.Attempt.ID, LeaseToken: claim.Job.LeaseToken, JobStatus: contracts.JobStatusFailed, AttemptStatus: contracts.AttemptStatusFailed, ErrorCode: "TARGET_CONNECTION_ERROR"}); err != nil {
+		t.Fatal(err)
+	}
+	replacement := f.createDefinition(t)
+	replacementRequest, err := f.service.Submit(ctx, f.users[0], f.databaseID, replacement.ID, replacement.Revision, contracts.DirectionApply, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacementRequest, err = f.service.Approve(ctx, f.users[1], replacementRequest.ID, replacement.Revision, replacementRequest.Round, f.groups[0], replacementRequest.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacementPlan, err := f.service.Plan(ctx, f.users[0], replacementRequest.ID, approvalEvidence{}, "replacement")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong, err := f.service.SubmitWithOrigin(ctx, f.users[0], f.databaseID, d.ID, d.Revision, contracts.DirectionForward, "", "wrong-execution")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong, err = f.service.Approve(ctx, f.users[1], wrong.ID, d.Revision, wrong.Round, f.groups[0], wrong.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.Plan(ctx, f.users[0], wrong.ID, approvalEvidence{}, "wrong-retry"); !errors.Is(err, contracts.ErrHeadMismatch) {
+		t.Fatalf("wrong failed origin accepted: %v", err)
+	}
+	retry, err := f.service.SubmitWithOrigin(ctx, f.users[0], f.databaseID, d.ID, d.Revision, contracts.DirectionForward, "", string(original.ExecutionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.service.Plan(ctx, f.users[0], retry.ID, approvalEvidence{}, "retry-up"); !errors.Is(err, contracts.ErrStaleApproval) {
+		t.Fatalf("failed forward reused approval: %v", err)
+	}
+	retry, err = f.service.Approve(ctx, f.users[1], retry.ID, d.Revision, retry.Round, f.groups[0], retry.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryPlan, err := f.service.Plan(ctx, f.users[0], retry.ID, approvalEvidence{}, "retry-up")
+	if err != nil || !retryPlan.ForwardAfterFailure || retryPlan.UpSQL != plan.UpSQL || retryPlan.RevisionID != plan.RevisionID {
+		t.Fatalf("retry plan: %+v %v", retryPlan, err)
+	}
+	if err = f.service.Revalidate(ctx, retryPlan, contracts.ActiveHeadState{}); err != nil {
+		t.Fatal(err)
+	}
+	// Operational projections must still be terminal/without progress when the
+	// worker starts. These negative fixtures never execute or publish a bypass.
+	for _, status := range []contracts.JobStatus{contracts.JobStatusPending, contracts.JobStatusRunning, contracts.JobStatusRetryWait, contracts.JobStatusBlocked, contracts.JobStatusUnknown, contracts.JobStatusPartial, contracts.JobStatusPartiallyReverted, contracts.JobStatusSuccess} {
+		if _, err = f.db.ExecContext(ctx, `UPDATE jobs SET status=$2 WHERE id=$1`, original.ID, status); err != nil {
+			t.Fatal(err)
+		}
+		if err = f.service.Revalidate(ctx, retryPlan, contracts.ActiveHeadState{}); !errors.Is(err, contracts.ErrStaleApproval) {
+			t.Fatalf("origin %s accepted: %v", status, err)
+		}
+		if err = f.service.Revalidate(ctx, replacementPlan, contracts.ActiveHeadState{}); !errors.Is(err, contracts.ErrHeadMismatch) {
+			t.Fatalf("replacement over %s accepted: %v", status, err)
+		}
+	}
+	if _, err = f.db.ExecContext(ctx, `UPDATE jobs SET status='FAILED',committed_batches=1,committed_rows=2 WHERE id=$1`, original.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.service.Revalidate(ctx, retryPlan, contracts.ActiveHeadState{}); !errors.Is(err, contracts.ErrStaleApproval) {
+		t.Fatalf("failed origin with committed progress accepted: %v", err)
+	}
+	if _, err = f.db.ExecContext(ctx, `UPDATE jobs SET committed_batches=0,committed_rows=0 WHERE id=$1`, original.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Publish(ctx, jobs.PublishInput{Plan: retryPlan, IdempotencyKey: "retry"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.ClaimNextDue(ctx, "fixture-worker", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.service.Revalidate(ctx, retryPlan, contracts.ActiveHeadState{}); err != nil {
+		t.Fatalf("claimed retry blocked itself: %v", err)
 	}
 }
