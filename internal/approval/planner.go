@@ -68,10 +68,17 @@ func BuildExecutionPlan(request Request, history []contracts.CommitHistoryEvent,
 			plan.OriginExecutionID = head.UnresolvedExecutionID
 		} else {
 			origin, rolledBack := rollbackOrigin(history, request.Migration.ID)
-			if !versionValid || head.UnresolvedReason != "" || !rolledBack || request.OriginExecutionID != origin {
+			failedForward := request.AllowedFailedForward && request.OriginExecutionID != ""
+			for _, event := range history {
+				if event.ExecutionID == request.OriginExecutionID {
+					failedForward = false
+				}
+			}
+			if !versionValid || head.UnresolvedReason != "" || (!failedForward && (!rolledBack || request.OriginExecutionID != origin)) {
 				return contracts.ExecutionPlan{}, contracts.ErrHeadMismatch
 			}
-			plan.OriginExecutionID = origin
+			plan.OriginExecutionID = request.OriginExecutionID
+			plan.ForwardAfterFailure = failedForward
 		}
 	case contracts.DirectionResume, contracts.DirectionCompensate:
 		if head.UnresolvedExecutionID == "" || request.OriginExecutionID != head.UnresolvedExecutionID || head.UnresolvedReason != contracts.GateReasonPartial && head.UnresolvedReason != contracts.GateReasonPartiallyReverted {

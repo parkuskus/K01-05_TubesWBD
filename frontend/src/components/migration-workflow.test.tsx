@@ -80,6 +80,7 @@ let head: {
   unresolved_execution_id?: string;
 } = { execution_id: "E0", migration_id: "", version: 0, unresolved_reason: "" };
 let historyTest = false;
+let failedForwardOrigins: Record<string, string> = {};
 const job: Job = {
   job_id: "j1",
   request_id: "req1",
@@ -117,7 +118,13 @@ function transport(handler: Handler, level = 2) {
       );
     if (path.includes("/history?") && !path.includes("cursor=") && !historyTest)
       return Promise.resolve(
-        data({ events: [], next_cursor: null, active_head: head, rollback_origins: { m1: "E1" } }),
+        data({
+          events: [],
+          next_cursor: null,
+          active_head: head,
+          rollback_origins: { m1: "E1" },
+          failed_forward_origins: failedForwardOrigins,
+        }),
       );
     return Promise.resolve(handler(path, init));
   });
@@ -146,6 +153,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   head = { execution_id: "E0", migration_id: "", version: 0, unresolved_reason: "" };
   historyTest = false;
+  failedForwardOrigins = {};
   api.setCsrfToken("test-csrf");
   params = new URLSearchParams();
   focusManager.setFocused(true);
@@ -929,4 +937,29 @@ it("keeps failed attempts with the same execution ID visible after successful re
       .getAllByLabelText("Snapshot SQL attempt")
       .map((field) => (field as HTMLTextAreaElement).value),
   ).toEqual([base.executed_sql, failedDown.executed_sql]);
+});
+
+it("offers failed Forward with the original revision and a separate replacement link", async () => {
+  head = { execution_id: "E0", migration_id: "", version: 0, unresolved_reason: "" };
+  failedForwardOrigins = { m1: "failed-execution" };
+  const fetcher = transport((path) =>
+    path.endsWith("/operation-requests")
+      ? data({ request: operation }, 201)
+      : data({ migration: { ...definition, attempted_at: job.created_at, state: "LOCKED" } }),
+  );
+  mount(<MigrationEditor id="1" migrationId="m1" />);
+  const replacement = await screen.findByRole("link", { name: "buat migration pengganti" });
+  expect(replacement.getAttribute("href")).toBe("/databases/1/migrations/new");
+  expect((screen.getByLabelText("SQL up asli") as HTMLTextAreaElement).readOnly).toBe(true);
+  await userEvent.click(await screen.findByRole("button", { name: "Ajukan Forward untuk review" }));
+  await userEvent.click(screen.getByRole("button", { name: "Ajukan review" }));
+  await waitFor(() => expect(push).toHaveBeenCalledWith("/operation-requests/req1"));
+  const [, init] = fetcher.mock.calls.find(([path]) => path.endsWith("/operation-requests"))!;
+  expect(JSON.parse(String(init.body))).toEqual({
+    migration_id: "m1",
+    revision: 1,
+    direction: "FORWARD",
+    expected_head: "E0",
+    origin_execution_id: "failed-execution",
+  });
 });

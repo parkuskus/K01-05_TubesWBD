@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"if3110.local/db-platform/internal/contracts"
 	"if3110.local/db-platform/internal/definition"
+	"if3110.local/db-platform/internal/jobs"
 )
 
 type validator interface {
@@ -488,8 +489,15 @@ func (s *Service) Plan(ctx context.Context, actor contracts.UserID, requestID co
 	if err != nil {
 		return contracts.ExecutionPlan{}, err
 	}
+	if request.Direction == contracts.DirectionForward && head.UnresolvedReason == "" {
+		origins, err := jobs.NewPostgresJobStore(s.db).FailedForwardOrigins(ctx, request.DatabaseID, head.Version, executionID)
+		if err != nil {
+			return contracts.ExecutionPlan{}, err
+		}
+		request.AllowedFailedForward = origins[request.Migration.ID] != "" && origins[request.Migration.ID] == request.OriginExecutionID
+	}
 	if request.Migration.Version > head.Version+1 {
-		allowed, err := s.canAdvanceAfterFailedVersions(ctx, request.DatabaseID, head.Version, request.Migration.Version, head.UnresolvedExecutionID, request.OriginExecutionID)
+		allowed, err := s.canAdvanceAfterFailedVersions(ctx, request, head, executionID, history)
 		if err != nil {
 			return contracts.ExecutionPlan{}, err
 		}
@@ -498,68 +506,62 @@ func (s *Service) Plan(ctx context.Context, actor contracts.UserID, requestID co
 	return BuildExecutionPlan(request, history, head, executionID)
 }
 
-func (s *Service) canAdvanceAfterFailedVersions(
-	ctx context.Context,
-	databaseID contracts.DatabaseID,
-	headVersion int64,
-	targetVersion int64,
-	unresolvedExecutionID contracts.ExecutionID,
-	requestOriginExecutionID contracts.ExecutionID,
-) (bool, error) {
-	if targetVersion <= headVersion+1 {
-		return false, nil
+// A locked definition alone is not a failed execution. Each skipped version
+// must have a terminal failed up job, or belong to the partial gate explicitly
+// resolved by this corrective request. Pending and unresolved jobs still block.
+func (s *Service) canAdvanceAfterFailedVersions(ctx context.Context, request Request, head contracts.ActiveHeadState, excludeExecutionID contracts.ExecutionID, history []contracts.CommitHistoryEvent) (bool, error) {
+	failed, err := jobs.NewPostgresJobStore(s.db).FailedForwardOrigins(ctx, request.DatabaseID, head.Version, excludeExecutionID)
+	if err != nil {
+		return false, err
 	}
-	var totalIntermediate, unlockedIntermediate int
-	if err := s.db.QueryRowContext(
-		ctx,
-		`SELECT count(*), count(*) FILTER (WHERE state <> 'LOCKED')
-		 FROM migration_definitions
-		 WHERE database_id = $1 AND version > $2 AND version < $3`,
-		databaseID,
-		headVersion,
-		targetVersion,
-	).Scan(&totalIntermediate, &unlockedIntermediate); err != nil {
-		return false, approvalError(err)
-	}
-	if totalIntermediate == 0 || unlockedIntermediate > 0 {
-		return false, nil
-	}
-
-	var jobsTable sql.NullString
-	if err := s.db.QueryRowContext(ctx, `SELECT to_regclass('jobs')`).Scan(&jobsTable); err != nil {
-		return false, approvalError(err)
-	}
-	if !jobsTable.Valid || strings.TrimSpace(jobsTable.String) == "" {
-		return true, nil
-	}
-
 	resolvingOrigin := ""
-	if requestOriginExecutionID != "" && requestOriginExecutionID == unresolvedExecutionID {
-		resolvingOrigin = string(requestOriginExecutionID)
+	if request.OriginExecutionID != "" && request.OriginExecutionID == head.UnresolvedExecutionID &&
+		(head.UnresolvedReason == contracts.GateReasonPartial || head.UnresolvedReason == contracts.GateReasonPartiallyReverted) {
+		resolvingOrigin = string(request.OriginExecutionID)
 	}
-
+	rows, err := s.db.QueryContext(ctx, `SELECT d.id::text,d.state,EXISTS(
+        SELECT 1 FROM jobs j WHERE j.database_id=d.database_id::text AND j.plan_payload->>'MigrationID'=d.id::text
+        AND $4::text<>'' AND (j.execution_id=$4 OR j.plan_payload->>'OriginExecutionID'=$4)
+        AND j.status IN ('PARTIAL','PARTIALLY_REVERTED'))
+        FROM migration_definitions d WHERE d.database_id=$1 AND d.version>$2 AND d.version<$3`,
+		request.DatabaseID, head.Version, request.Migration.Version, resolvingOrigin)
+	if err != nil {
+		return false, approvalError(err)
+	}
+	defer rows.Close()
+	found := false
+	for rows.Next() {
+		var id, state string
+		var corrective bool
+		if err := rows.Scan(&id, &state, &corrective); err != nil {
+			return false, approvalError(err)
+		}
+		found = true
+		if state != "LOCKED" || (failed[id] == "" && !corrective) {
+			return false, nil
+		}
+		for _, event := range history {
+			if failed[id] != "" && event.ExecutionID == failed[id] {
+				return false, nil
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, approvalError(err)
+	}
+	rows.Close()
+	if !found {
+		return false, nil
+	}
 	var blockingJobs int
-	if err := s.db.QueryRowContext(
-		ctx,
-		`SELECT count(*)
-		 FROM migration_definitions d
-		 JOIN operation_requests o ON o.migration_id = d.id AND o.database_id = d.database_id
-		 JOIN jobs j ON j.request_id = o.id::text AND j.database_id = d.database_id::text
-		 WHERE d.database_id = $1
-		   AND d.version > $2
-		   AND d.version < $3
-		   AND (
-			j.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT', 'UNKNOWN', 'BLOCKED')
-			OR (
-				j.status IN ('PARTIAL', 'PARTIALLY_REVERTED')
-				AND ($4 = '' OR (j.execution_id <> $4 AND COALESCE(j.plan_payload->>'OriginExecutionID', '') <> $4))
-			)
-		   )`,
-		databaseID,
-		headVersion,
-		targetVersion,
-		resolvingOrigin,
-	).Scan(&blockingJobs); err != nil {
+	err = s.db.QueryRowContext(ctx, `SELECT count(*) FROM migration_definitions d JOIN jobs j
+        ON j.database_id=d.database_id::text AND j.plan_payload->>'MigrationID'=d.id::text
+        WHERE d.database_id=$1 AND d.version>$2 AND d.version<$3 AND (
+            j.status IN ('PENDING','RUNNING','RETRY_WAIT','UNKNOWN','BLOCKED') OR
+            (j.status IN ('PARTIAL','PARTIALLY_REVERTED') AND
+                ($4='' OR (j.execution_id<>$4 AND COALESCE(j.plan_payload->>'OriginExecutionID','')<>$4))))`,
+		request.DatabaseID, head.Version, request.Migration.Version, resolvingOrigin).Scan(&blockingJobs)
+	if err != nil {
 		return false, approvalError(err)
 	}
 	return blockingJobs == 0, nil
@@ -586,6 +588,27 @@ func (s *Service) Revalidate(ctx context.Context, plan contracts.ExecutionPlan, 
 	}
 	if currentHead.ExecutionID != plan.ExpectedActiveHead {
 		return contracts.ErrHeadMismatch
+	}
+	if plan.ForwardAfterFailure {
+		if currentHead.UnresolvedReason != "" {
+			return contracts.ErrExecutionGateBlocked
+		}
+		origins, err := jobs.NewPostgresJobStore(s.db).FailedForwardOrigins(ctx, plan.TargetDatabaseID, currentHead.Version, plan.ExecutionID)
+		if err != nil {
+			return err
+		}
+		if origins[string(plan.MigrationID)] != plan.OriginExecutionID {
+			return contracts.ErrStaleApproval
+		}
+	}
+	if (plan.Direction == contracts.DirectionApply || plan.Direction == contracts.DirectionForward) && plan.Version > currentHead.Version+1 {
+		allowed, err := s.canAdvanceAfterFailedVersions(ctx, request, currentHead, plan.ExecutionID, nil)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return contracts.ErrHeadMismatch
+		}
 	}
 	isRecovery := plan.Direction == contracts.DirectionResume ||
 		plan.Direction == contracts.DirectionCompensate ||

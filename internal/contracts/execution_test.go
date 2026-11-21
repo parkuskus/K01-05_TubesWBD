@@ -26,6 +26,34 @@ func validNormalPlan() ExecutionPlan {
 	return plan
 }
 
+func TestFailedForwardMarkerIsSealedAndDirectionBound(t *testing.T) {
+	p := validNormalPlan()
+	p.Direction = DirectionForward
+	p.OriginExecutionID = "failed-origin"
+	oldChecksum := p.ComputeChecksum()
+	p.ForwardAfterFailure = true
+	if p.ComputeChecksum() == oldChecksum {
+		t.Fatal("failed-forward marker not sealed")
+	}
+	p.PlanChecksum = p.ComputeChecksum()
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	p.ForwardAfterFailure = false
+	if err := p.Validate(); !errors.Is(err, ErrInvalidExecutionPlan) {
+		t.Fatalf("marker tampering accepted: %v", err)
+	}
+	if p.ComputeChecksum() != oldChecksum {
+		t.Fatal("existing forward checksum changed")
+	}
+	p.ForwardAfterFailure = true
+	p.Direction = DirectionApply
+	p.PlanChecksum = p.ComputeChecksum()
+	if err := p.Validate(); !errors.Is(err, ErrInvalidExecutionPlan) {
+		t.Fatalf("marker on APPLY accepted: %v", err)
+	}
+}
+
 func TestExecutionEnumsValidation(t *testing.T) {
 	validDirections := []OperationDirection{
 		DirectionApply,
@@ -157,4 +185,3 @@ func TestExecutionPlanValidationAndSelectedSQL(t *testing.T) {
 		}
 	})
 }
-

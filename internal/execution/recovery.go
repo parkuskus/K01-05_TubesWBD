@@ -180,7 +180,7 @@ func gateMatchesJob(gateExecID contracts.ExecutionID, gateJobID contracts.JobID,
 	if gateExecID == "" || gateExecID == job.ExecutionID {
 		return true
 	}
-	if job.Plan.OriginExecutionID != "" && gateExecID == job.Plan.OriginExecutionID {
+	if !job.Plan.ForwardAfterFailure && job.Plan.OriginExecutionID != "" && gateExecID == job.Plan.OriginExecutionID {
 		return true
 	}
 	return false
@@ -231,7 +231,9 @@ func ReconcileUnknownExecution(
 	)
 	if job.Mode == contracts.ModeBatch {
 		ckptExecID := job.ExecutionID
-		if job.Plan.OriginExecutionID != "" {
+		// A failed Forward starts its own scope; its origin is only review
+		// context, not the execution whose checkpoint it should resume.
+		if job.Plan.OriginExecutionID != "" && !job.Plan.ForwardAfterFailure {
 			ckptExecID = job.Plan.OriginExecutionID
 		}
 		if c, ok, ckptErr := ReadBatchCheckpoint(ctx, lock.Conn(), ckptExecID); ckptErr == nil && ok {
@@ -283,7 +285,7 @@ func ReconcileUnknownExecution(
 	// attempt left committed batches on the target DB that must be reconciled to PARTIAL / PARTIALLY_REVERTED.
 	if !found && job.Mode == contracts.ModeBatch && ckptFound && ckpt.CommittedBatches > 0 {
 		ckptExecID := job.ExecutionID
-		if job.Plan.OriginExecutionID != "" {
+		if job.Plan.OriginExecutionID != "" && !job.Plan.ForwardAfterFailure {
 			ckptExecID = job.Plan.OriginExecutionID
 		}
 		alreadyPartialForThisJob := (job.Direction == contracts.DirectionApply || job.Direction == contracts.DirectionForward) &&
@@ -496,4 +498,3 @@ func isTransientErrorCode(code string) bool {
 		code == "57P02" ||
 		code == "57P03"
 }
-

@@ -30,6 +30,29 @@ func TestBuildExecutionPlanRequiresEveryApprovalAndUsesOriginalSQL(t *testing.T)
 	}
 }
 
+func TestBuildExecutionPlanForwardAfterFailedExecution(t *testing.T) {
+	r := validPlanRequest()
+	r.Direction, r.OriginExecutionID = contracts.DirectionForward, "failed-up"
+	head := contracts.ActiveHeadState{ExecutionID: r.ExpectedHead, Version: 1}
+	if _, err := BuildExecutionPlan(r, nil, head, "retry"); !errors.Is(err, contracts.ErrHeadMismatch) {
+		t.Fatalf("unverified failed origin: %v", err)
+	}
+	r.AllowedFailedForward = true
+	plan, err := BuildExecutionPlan(r, nil, head, "retry")
+	if err != nil || !plan.ForwardAfterFailure || plan.OriginExecutionID != "failed-up" || plan.UpSQL != r.Migration.UpSQL || plan.ExecutionID != "retry" {
+		t.Fatalf("failed forward: %+v %v", plan, err)
+	}
+	committed := []contracts.CommitHistoryEvent{{ExecutionID: "failed-up", MigrationID: contracts.MigrationID(r.Migration.ID), Version: 2, Direction: contracts.DirectionApply}}
+	if _, err := BuildExecutionPlan(r, committed, head, "retry"); !errors.Is(err, contracts.ErrHeadMismatch) {
+		t.Fatalf("committed origin treated as failed: %v", err)
+	}
+	head.UnresolvedReason = contracts.GateReasonUnknown
+	head.UnresolvedExecutionID = "failed-up"
+	if _, err := BuildExecutionPlan(r, nil, head, "retry"); !errors.Is(err, contracts.ErrHeadMismatch) {
+		t.Fatalf("forward through UNKNOWN: %v", err)
+	}
+}
+
 func validPlanRequest() Request {
 	return Request{
 		ID: "7", DatabaseID: "3", MigrationID: "11", Revision: 2,

@@ -19,14 +19,23 @@ import (
 )
 
 type executionFixture struct {
-	level    contracts.AccessLevel
-	job      jobs.Job
-	head     contracts.ActiveHeadState
-	events   []contracts.CommitHistoryEvent
-	reads    int
-	err      error
-	listed   []contracts.JobSummary
-	attempts []contracts.JobAttemptSummary
+	level         contracts.AccessLevel
+	job           jobs.Job
+	head          contracts.ActiveHeadState
+	events        []contracts.CommitHistoryEvent
+	reads         int
+	err           error
+	listed        []contracts.JobSummary
+	attempts      []contracts.JobAttemptSummary
+	failedOrigins map[string]contracts.ExecutionID
+}
+
+func (f *executionFixture) FailedForwardOrigins(context.Context, contracts.DatabaseID, int64, contracts.ExecutionID) (map[string]contracts.ExecutionID, error) {
+	f.reads++
+	if f.failedOrigins != nil {
+		return f.failedOrigins, f.err
+	}
+	return map[string]contracts.ExecutionID{}, f.err
 }
 
 func (f *executionFixture) ListAttemptHistoryPage(context.Context, contracts.DatabaseID, time.Time, string, int, bool) ([]contracts.AttemptHistory, error) {
@@ -158,6 +167,26 @@ func TestExecutionAPIAuthorizesBeforeReadingSQL(t *testing.T) {
 				t.Fatalf("unauthorized response: %d %s, reads %d", w.Code, w.Body.String(), f.reads)
 			}
 		})
+	}
+}
+
+func TestExecutionAPIExposesFailedOriginsOnlyWithoutRecoveryGate(t *testing.T) {
+	f := &executionFixture{level: contracts.AccessViewOnly, failedOrigins: map[string]contracts.ExecutionID{"11": "failed-up"}}
+	h := executionAPI(t, f, &testSessions{user: "1"})
+	for _, reason := range []contracts.GateReason{"", contracts.GateReasonPartial, contracts.GateReasonPartiallyReverted, contracts.GateReasonUnknown} {
+		f.head.UnresolvedReason = reason
+		w := executionGET(h, "/api/v1/databases/2/history?hide_rollback=true")
+		var body struct {
+			Data struct {
+				Origins map[string]contracts.ExecutionID `json:"failed_forward_origins"`
+			} `json:"data"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil {
+			t.Fatal(w.Body.String())
+		}
+		if (body.Data.Origins["11"] == "failed-up") != (reason == "") {
+			t.Fatalf("gate %s exposed wrong forward origin: %s", reason, w.Body.String())
+		}
 	}
 }
 

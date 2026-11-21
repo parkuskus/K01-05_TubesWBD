@@ -189,13 +189,62 @@ func (c *fakeRecoveryConn) QueryContext(ctx context.Context, query string, args 
 	return c.fakeOrdinaryConn.QueryContext(ctx, query, args)
 }
 
+func TestFailedBatchForwardReconcilesItsOwnCheckpoint(t *testing.T) {
+	engine := newFakeBatchEngineDB(map[int64]string{10: "PENDING", 20: "PENDING", 30: "PENDING", 40: "PENDING"})
+	db := sql.OpenDB(fakeBatchEngineConnector{db: engine})
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	gates := newMemoryGateStore()
+	executor := NewBatchExecutor(gates, nil)
+	// The original FAILED job stopped before freezing scope, so it has no
+	// checkpoint. This reviewed Forward starts a new execution and scope.
+	failed := sampleBatchPlan(contracts.DirectionApply)
+	forward := failed
+	forward.RequestID, forward.ExecutionID = "forward-request", "forward-execution"
+	forward.Direction, forward.OriginExecutionID = contracts.DirectionForward, failed.ExecutionID
+	forward.ForwardAfterFailure = true
+	forward.PlanChecksum = forward.ComputeChecksum()
+	engine.failOnBatchNo = 2
+	env := buildExecutionEnv(conn, forward, "forward-job", "forward-attempt")
+	result, err := executor.Execute(ctx, env)
+	if err != nil || result.JobStatus != contracts.JobStatusPartial || result.CommittedBatches != 1 {
+		t.Fatalf("forward partial: %+v %v", result, err)
+	}
+	reconciled, err := ReconcileUnknownExecution(ctx, &TargetSessionLock{conn: conn}, gates, env.Claimed.Job)
+	if err != nil || reconciled.ReconciledStatus != contracts.JobStatusPartial || reconciled.CommittedBatches != 1 || reconciled.CommittedRows != 2 {
+		t.Fatalf("forward reconciled using failed origin checkpoint: %+v %v", reconciled, err)
+	}
+	if engine.head.UnresolvedExecutionID != forward.ExecutionID || engine.checkpoints[string(failed.ExecutionID)].CommittedBatches != 0 {
+		t.Fatal("forward changed the origin checkpoint or lost its own partial gate")
+	}
+
+	// A newly unresolved origin belongs to another execution. Reconciliation of
+	// this Forward must leave its UNKNOWN gate intact for that origin's recovery.
+	if err := SetTargetMigrationGate(ctx, conn, failed.ExecutionID, contracts.GateReasonUnknown); err != nil {
+		t.Fatal(err)
+	}
+	if err := gates.SetGate(ctx, forward.TargetDatabaseID, failed.ExecutionID, "failed-job", contracts.GateReasonUnknown, "origin unresolved"); err != nil {
+		t.Fatal(err)
+	}
+	reconciled, err = ReconcileUnknownExecution(ctx, &TargetSessionLock{conn: conn}, gates, env.Claimed.Job)
+	gate, exists, gateErr := gates.GetGate(ctx, forward.TargetDatabaseID)
+	if err != nil || reconciled.GateCleared || engine.head.UnresolvedReason != contracts.GateReasonUnknown || !exists || gateErr != nil || gate.ExecutionID != failed.ExecutionID {
+		t.Fatalf("forward cleared another execution's gate: %+v %v %+v %v", reconciled, err, gate, gateErr)
+	}
+}
+
 // TestRecoveryReconcilesUnknownCommitWhenProofExistsWithoutReexecutingSQL verifies UNKNOWN-01:
 // When tx.Commit() fails due to a dropped connection after PostgreSQL actually committed
 // the transaction on the server:
-// 1. Attempt 1 returns UNKNOWN and activates the UNKNOWN gate in platform & target.
-// 2. Recovery Attempt 2 (after acquiring the session advisory lock on a healthy connection)
-//    finds the commit proof in execution_commits, clears the UNKNOWN gate, and reconciles
-//    the job to SUCCESS without re-executing user SQL.
+//  1. Attempt 1 returns UNKNOWN and activates the UNKNOWN gate in platform & target.
+//  2. Recovery Attempt 2 (after acquiring the session advisory lock on a healthy connection)
+//     finds the commit proof in execution_commits, clears the UNKNOWN gate, and reconciles
+//     the job to SUCCESS without re-executing user SQL.
 func TestRecoveryReconcilesUnknownCommitWhenProofExistsWithoutReexecutingSQL(t *testing.T) {
 	target := newFakeRecoveryTargetDB("target_unknown_01")
 	target.commitErr = io.ErrUnexpectedEOF
@@ -293,10 +342,10 @@ func TestRecoveryReconcilesUnknownCommitWhenProofExistsWithoutReexecutingSQL(t *
 
 // TestRecoveryReconcilesUnknownCommitWhenProofMissingAndAllowsSafeRetry verifies UNKNOWN-02:
 // When tx.Commit() fails and PostgreSQL rolled back the transaction on the server:
-// 1. Attempt 1 returns UNKNOWN and sets the UNKNOWN gate.
-// 2. Recovery Attempt 2 (holding the session advisory lock, proving the old session ended)
-//    finds NO commit proof in execution_commits, clears the UNKNOWN gate, and safely executes
-//    the migration once to completion.
+//  1. Attempt 1 returns UNKNOWN and sets the UNKNOWN gate.
+//  2. Recovery Attempt 2 (holding the session advisory lock, proving the old session ended)
+//     finds NO commit proof in execution_commits, clears the UNKNOWN gate, and safely executes
+//     the migration once to completion.
 func TestRecoveryReconcilesUnknownCommitWhenProofMissingAndAllowsSafeRetry(t *testing.T) {
 	target := newFakeRecoveryTargetDB("target_unknown_02")
 	target.commitErr = io.ErrUnexpectedEOF
