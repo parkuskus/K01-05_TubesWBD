@@ -22,12 +22,15 @@ const fixture = JSON.parse(readFileSync(path, "utf8")) as {
   database_id: string;
   failure_database_id: string;
   failed_job_id: string;
+  review_migration_id: string;
   extra_history: number;
   history: string[];
 };
 if (
   fixture.origin !== origin ||
-  ![fixture.database_id, fixture.failure_database_id].every((id) => /^[1-9]\d*$/.test(id)) ||
+  ![fixture.database_id, fixture.failure_database_id, fixture.review_migration_id].every((id) =>
+    /^[1-9]\d*$/.test(id),
+  ) ||
   fixture.extra_history < 55
 ) {
   throw new Error(
@@ -84,6 +87,7 @@ it("renders real failed SQL and metadata after the target transaction rolls back
 });
 
 it("filters successful rollback pairs before real API pagination without duplicate records", async () => {
+  let allRecords: HistoryEvent[] = [];
   for (const hide of [false, true]) {
     const records: HistoryEvent[] = [];
     let cursor: string | null = "";
@@ -102,7 +106,24 @@ it("filters successful rollback pairs before real API pagination without duplica
       expect(record.attempt_id).toBeTruthy();
       expect(record.executed_sql).toBeTruthy();
     }
-    expect(records).toHaveLength(fixture.extra_history + (hide ? 3 : 5));
+    if (!hide) {
+      // Count the seed exactly; the workflow suite appends its own migration.
+      expect(
+        records.filter((record) => record.migration_id !== fixture.review_migration_id),
+      ).toHaveLength(fixture.extra_history + 5);
+      allRecords = records;
+    } else {
+      const hiddenExecutions = new Set(
+        allRecords
+          .filter((record) => record.direction === "ROLLBACK" && record.reverts_execution_id)
+          .flatMap((record) => [record.execution_id, record.reverts_execution_id]),
+      );
+      expect(records.map((record) => record.record_id)).toEqual(
+        allRecords
+          .filter((record) => !hiddenExecutions.has(record.execution_id))
+          .map((record) => record.record_id),
+      );
+    }
     for (const execution of fixture.history) {
       expect(records.some((record) => record.execution_id === execution)).toBe(
         !hide || !fixture.history.slice(1, 3).includes(execution),
