@@ -70,32 +70,50 @@ it("creates a user through JSON and refreshes the account list", async () => {
   expect(refreshSession).toHaveBeenCalled();
 });
 
-it("requires confirmation for role removal and preserves a last-admin rejection", async () => {
-  const fetcher = vi
-    .fn()
-    .mockImplementation((_path: string, init: RequestInit) =>
-      Promise.resolve(
-        init.method === "PATCH"
-          ? Response.json(
-              { error: { code: "LAST_ADMIN", message: "internal unsafe detail" } },
-              { status: 409 },
-            )
-          : Response.json({ data: { users: [identity] } }),
-      ),
-    );
+it("requires confirmation and preserves a server conflict when the administrator list becomes stale", async () => {
+  const fetcher = vi.fn().mockImplementation((_path: string, init: RequestInit) =>
+    Promise.resolve(
+      init.method === "PATCH"
+        ? Response.json(
+            { error: { code: "CONFLICT", message: "internal unsafe detail" } },
+            { status: 409 },
+          )
+        : Response.json({
+            data: {
+              users: [identity, { id: "8", username: "other-admin", is_platform_admin: true }],
+            },
+          }),
+    ),
+  );
   vi.stubGlobal("fetch", fetcher);
   const user = userEvent.setup();
   mount(<UsersWorkspace />);
-  await user.click(await screen.findByRole("button", { name: "Cabut admin" }));
+  const row = await screen.findByRole("row", { name: /^admin/ });
+  await user.click(within(row).getByRole("button", { name: "Cabut admin" }));
   expect(fetcher.mock.calls.filter(([, init]) => init.method === "PATCH")).toHaveLength(0);
   await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cabut admin" }));
   expect(
     await screen.findByText(
-      "Administrator terakhir tidak dapat dihapus atau diturunkan hak aksesnya.",
+      "Perubahan ditolak karena data berubah atau masih digunakan. Muat ulang data dan periksa kembali.",
     ),
   ).toBeTruthy();
   expect(screen.getByRole("dialog")).toBeTruthy();
   expect(screen.queryByText("internal unsafe detail")).toBeNull();
+});
+
+it("explains last-administrator protection without sending an invalid mutation", async () => {
+  const fetcher = vi.fn().mockResolvedValue(Response.json({ data: { users: [identity] } }));
+  vi.stubGlobal("fetch", fetcher);
+  mount(<UsersWorkspace />);
+  const role = await screen.findByRole("button", { name: "Cabut admin" });
+  const deletion = screen.getByRole("button", { name: "Hapus" });
+  expect((role as HTMLButtonElement).disabled).toBe(true);
+  expect((deletion as HTMLButtonElement).disabled).toBe(true);
+  expect(role.getAttribute("aria-describedby")).toBe(deletion.getAttribute("aria-describedby"));
+  expect(screen.getByText(/Administrator terakhir dilindungi/)).toBeTruthy();
+  await userEvent.click(role);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(fetcher.mock.calls.some(([, init]) => init?.method)).toBe(false);
 });
 
 it("focuses sanitized field validation and keeps the user form available for correction", async () => {
