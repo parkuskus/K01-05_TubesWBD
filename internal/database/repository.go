@@ -171,15 +171,32 @@ func (s *postgresStore) update(ctx context.Context, id contracts.DatabaseID, in 
 }
 
 func (s *postgresStore) delete(ctx context.Context, id contracts.DatabaseID) error {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM database_connections WHERE id=$1`, id)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	n, err := result.RowsAffected()
-	if err == nil && n == 0 {
-		return sql.ErrNoRows
+	defer tx.Rollback()
+	var lockedID string
+	if err := tx.QueryRowContext(ctx, `SELECT id::text FROM database_connections WHERE id=$1 FOR UPDATE`, id).Scan(&lockedID); err != nil {
+		return err
 	}
-	return err
+	// Jobs and gates also exist without definition FKs (for example restored
+	// queue records). Do not delete the connection needed to recover them.
+	var inUse bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM database_execution_gates WHERE database_id=$1::text) OR
+		EXISTS(SELECT 1 FROM jobs WHERE database_id=$1::text AND status IN
+			('PENDING','RUNNING','RETRY_WAIT','UNKNOWN','BLOCKED','PARTIAL','PARTIALLY_REVERTED'))`, id).Scan(&inUse); err != nil {
+		return err
+	}
+	if inUse {
+		return ErrInUse
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM database_connections WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func storageError(err error) error {

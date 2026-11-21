@@ -484,6 +484,10 @@ func resolveRollbackTargetHead(
 // ValidateUserSQL rejects empty SQL, manual transaction control statements
 // (including ABORT and PREPARE TRANSACTION), and any reference
 // to the internal if3110_platform schema outside quoted string literals and comments.
+// This is a protocol guard, not a SQL sandbox: functions, triggers and dynamic
+// SQL retain the target role's privileges. Migration authors/reviewers must be
+// trusted with that role, including its metadata; use a dedicated target role
+// without cluster administration privileges.
 func ValidateUserSQL(sqlText string) error {
 	trimmed := strings.TrimSpace(sqlText)
 	if trimmed == "" {
