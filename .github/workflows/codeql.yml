@@ -59,11 +59,14 @@ jobs:
         if: matrix.language == 'go'
         run: go build ./...
 
-      - name: Analyze and upload code scanning results
+      - name: Analyze and generate SARIF
         uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
         with:
           category: /language:${{ matrix.language }}
           output: codeql-results
+          # Code scanning is unavailable; preserve the SARIF artifact below.
+          upload: never
+          upload-database: false
 
       - name: Preserve SARIF evidence
         if: always()
