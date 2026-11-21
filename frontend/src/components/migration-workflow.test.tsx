@@ -72,7 +72,13 @@ const operation: OperationDTO = {
     },
   ],
 };
-let head = { execution_id: "E0", migration_id: "", version: 0, unresolved_reason: "" };
+let head: {
+  execution_id: string;
+  migration_id: string;
+  version: number;
+  unresolved_reason: string;
+  unresolved_execution_id?: string;
+} = { execution_id: "E0", migration_id: "", version: 0, unresolved_reason: "" };
 let historyTest = false;
 const job: Job = {
   job_id: "j1",
@@ -688,10 +694,55 @@ it("explains unsafe compensation and prevents another recovery submission", asyn
   );
   mount(<JobWorkspace id="j1" />);
   expect(await screen.findByText(/Buat migration perbaikan baru/)).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Buat migration perbaikan" }).getAttribute("href")).toBe(
+    "/databases/1/migrations/new",
+  );
   expect(
     (screen.getByRole("button", { name: "Ajukan lanjutkan kompensasi" }) as HTMLButtonElement)
       .disabled,
   ).toBe(true);
+});
+
+it("explains corrective execution binding and submits the unresolved origin without replacement recovery SQL", async () => {
+  head = {
+    execution_id: "E0",
+    migration_id: "previous",
+    version: 0,
+    unresolved_reason: "PARTIAL",
+    unresolved_execution_id: "partial-origin",
+  };
+  const fetcher = transport((path) =>
+    path.endsWith("/validate")
+      ? data({
+          validation: {
+            revision: 1,
+            checksum: definition.checksum,
+            valid: true,
+            errors: [],
+            warnings: [],
+          },
+        })
+      : path.endsWith("/operation-requests")
+        ? data({ request: operation }, 201)
+        : data({ migration: definition }),
+  );
+  mount(<MigrationEditor id="1" migrationId="m1" />);
+  const warning = await screen.findByRole("complementary", { name: "Migration perbaikan" });
+  expect(warning.textContent).toContain("partial-origin");
+  expect(warning.textContent).toContain("kondisi data yang tersisa");
+  await userEvent.click(screen.getByRole("button", { name: "Validasi revisi tersimpan" }));
+  await userEvent.click(await screen.findByRole("button", { name: "Ajukan Apply untuk review" }));
+  expect(screen.getByRole("dialog").textContent).toContain("terikat execution partial-origin");
+  await userEvent.click(screen.getByRole("button", { name: "Ajukan review" }));
+  await waitFor(() => expect(push).toHaveBeenCalledWith("/operation-requests/req1"));
+  const [, init] = fetcher.mock.calls.find(([path]) => path.endsWith("/operation-requests"))!;
+  expect(JSON.parse(String(init.body))).toEqual({
+    migration_id: "m1",
+    revision: 1,
+    direction: "APPLY",
+    expected_head: "E0",
+    origin_execution_id: "partial-origin",
+  });
 });
 
 it.each(["ROLLBACK", "FORWARD"] as const)(

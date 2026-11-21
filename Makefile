@@ -1,4 +1,4 @@
-.PHONY: generate migrate run worker seed-bench test test-unit test-integration test-scripts setup-test-dbs frontend-install frontend-dev frontend-build frontend-start frontend-check
+.PHONY: generate migrate run worker seed-bench test test-unit test-integration test-scripts setup-test-dbs frontend-install frontend-dev frontend-build frontend-start frontend-check frontend-acceptance
 
 generate:
 	go run github.com/a-h/templ/cmd/templ@v0.3.960 generate
@@ -41,6 +41,10 @@ frontend-build:
 
 frontend-start:
 	npm --prefix frontend run start
+
+# Requires an explicitly confirmed, seeded disposable F10 runtime; never skips.
+frontend-acceptance:
+	npm --prefix frontend run test:acceptance
 
 frontend-check:
 	npm --prefix frontend run lint

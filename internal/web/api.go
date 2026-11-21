@@ -32,6 +32,9 @@ func protectRoutes(config Config, next http.Handler) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	// gorilla/csrf TrustedOrigins is host-only (GO-2025-3884). The outer
+	// exact scheme+host check below must run before that middleware, even
+	// with a valid token. Keep synchronizer-token enforcement enabled too.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		isAPI := strings.HasPrefix(r.URL.Path, "/api/")
 		if isAPI {

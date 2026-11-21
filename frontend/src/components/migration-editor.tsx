@@ -420,6 +420,18 @@ function EditorForm({
             </p>
           )}
           {history.isError && <ResourceError error={history.error} retry={history.refetch} />}
+          {correctiveOrigin && definition.state === "DRAFT" && (
+            <aside
+              aria-label="Migration perbaikan"
+              className="rounded-md bg-warning-surface p-4 text-sm leading-6 text-warning"
+            >
+              Database masih ditahan oleh execution{" "}
+              <span className="font-mono [overflow-wrap:anywhere]">{correctiveOrigin}</span>. SQL
+              baru ini diajukan sebagai migration perbaikan untuk kondisi data yang tersisa. Periksa
+              data dan dampaknya bersama seluruh leader. Database tetap ditahan sampai perbaikan
+              berhasil di-commit.
+            </aside>
+          )}
           {definition.state === "DRAFT" && (
             <ActionButton
               disabled={dirty || pending || conflict}
@@ -471,7 +483,7 @@ function EditorForm({
                   <MutationDialog
                     key={direction}
                     title={`Ajukan ${directionLabels[direction]}`}
-                    description={`Ajukan v${definition.version}, revisi ${definition.revision_id}, mode ${definition.mode}. Posisi aktif yang ditinjau: ${head?.execution_id || "awal"}. Server memvalidasi SQL asli dan seluruh leader harus meninjau sebelum dapat masuk antrean.`}
+                    description={`Ajukan v${definition.version}, revisi ${definition.revision_id}, mode ${definition.mode}. Posisi aktif yang ditinjau: ${head?.execution_id || "awal"}. ${correctiveOrigin && direction === "APPLY" ? `Migration perbaikan ini terikat execution ${correctiveOrigin}; pastikan SQL sesuai kondisi data yang tersisa. ` : ""}Server memvalidasi SQL asli dan seluruh leader harus meninjau sebelum dapat masuk antrean.`}
                     trigger={
                       <Button variant="secondary">
                         Ajukan {directionLabels[direction]} untuk review

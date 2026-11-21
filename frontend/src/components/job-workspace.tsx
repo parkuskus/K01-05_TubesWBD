@@ -109,10 +109,18 @@ export function JobWorkspace({ id }: { id: string }) {
         </p>
       )}
       {item.error_code === "UNSAFE_BATCH_COMPENSATION" && (
-        <p className="rounded-md bg-warning-surface p-4 text-sm leading-6 text-warning">
-          Kompensasi tidak aman karena data telah berubah. Buat migration perbaikan baru dan ajukan
-          review; periksa pemulihan database bersama pengelola.
-        </p>
+        <div className="space-y-3 rounded-md bg-warning-surface p-4 text-sm leading-6 text-warning">
+          <p>
+            Kompensasi tidak aman karena data telah berubah. Buat migration perbaikan baru dan
+            ajukan review; periksa pemulihan database bersama pengelola.
+          </p>
+          <Link
+            href={`/databases/${resourceID(item.database_id)}/migrations/new`}
+            className={buttonStyles({ variant: "secondary" })}
+          >
+            Buat migration perbaikan
+          </Link>
+        </div>
       )}
       <JobRecovery
         item={item}

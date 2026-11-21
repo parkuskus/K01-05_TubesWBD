@@ -81,6 +81,16 @@ export function OperationWorkspace({ id }: { id: string }) {
         </DetailRow>
       </dl>
       <PlanDetails plan={{ ...item.plan, compatibility_notes: item.compatibility_notes }} />
+      {item.direction === "APPLY" && item.plan.origin_execution_id && (
+        <p role="note" className="rounded-md bg-warning-surface p-4 text-sm leading-6 text-warning">
+          Ini migration perbaikan untuk execution{" "}
+          <span className="font-mono [overflow-wrap:anywhere]">
+            {item.plan.origin_execution_id}
+          </span>
+          . Tinjau kondisi data yang tersisa dan SQL koreksinya. Database tetap ditahan sampai
+          perbaikan berhasil di-commit.
+        </p>
+      )}
       <section className="min-w-0 space-y-4">
         <h2 className="text-base font-semibold">Persetujuan seluruh grup</h2>
         <p className="text-sm leading-6 text-ink-secondary">

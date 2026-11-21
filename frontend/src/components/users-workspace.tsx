@@ -38,6 +38,8 @@ function UsersList() {
     users.data?.users.filter((user) =>
       user.username.toLowerCase().includes(search.trim().toLowerCase()),
     ) ?? [];
+  const administrators = users.data?.users.filter((user) => user.is_platform_admin) ?? [];
+  const lastAdministrator = administrators.length === 1 ? administrators[0].id : null;
   async function change(action: Promise<unknown>) {
     await action;
     await refresh();
@@ -204,7 +206,14 @@ function UsersList() {
                           submitLabel={user.is_platform_admin ? "Cabut admin" : "Jadikan admin"}
                           danger={user.is_platform_admin}
                           trigger={
-                            <Button variant="ghost" size="small">
+                            <Button
+                              variant="ghost"
+                              size="small"
+                              disabled={user.id === lastAdministrator}
+                              aria-describedby={
+                                user.id === lastAdministrator ? `last-admin-${user.id}` : undefined
+                              }
+                            >
                               {user.is_platform_admin ? "Cabut admin" : "Jadikan admin"}
                             </Button>
                           }
@@ -222,13 +231,30 @@ function UsersList() {
                           submitLabel="Hapus pengguna"
                           danger
                           trigger={
-                            <Button variant="ghost" size="small" className="text-danger">
+                            <Button
+                              variant="ghost"
+                              size="small"
+                              className="text-danger"
+                              disabled={user.id === lastAdministrator}
+                              aria-describedby={
+                                user.id === lastAdministrator ? `last-admin-${user.id}` : undefined
+                              }
+                            >
                               Hapus
                             </Button>
                           }
                           onSubmit={() => change(platform.deleteUser(user.id))}
                         />
                       </div>
+                      {user.id === lastAdministrator && (
+                        <p
+                          id={`last-admin-${user.id}`}
+                          className="mt-2 max-w-64 text-xs leading-5 text-ink-secondary"
+                        >
+                          Administrator terakhir dilindungi. Tetapkan administrator lain sebelum
+                          menghapus akun atau mencabut haknya.
+                        </p>
+                      )}
                     </td>
                   </tr>
                 ))}
