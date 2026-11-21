@@ -1,0 +1,147 @@
+name: SPA and API acceptance
+
+on:
+  pull_request:
+    branches: [main, milestone/2]
+  push:
+    branches: [main, milestone/2]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    name: React forms with production API and worker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_ci_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s --health-timeout=5s --health-retries=10
+    env:
+      APP_ENV: test
+      PORT: "8080"
+      SECURE_COOKIES: "false"
+      FRONTEND_ORIGIN: http://127.0.0.1:3000
+      GO_API_ORIGIN: http://127.0.0.1:8080
+      PLATFORM_DATABASE_URL: postgres://platform_app:f10_database_fixture@127.0.0.1:5432/f10_platform_test?sslmode=disable
+      INITIAL_ADMIN_USERNAME: F10Admin
+      INITIAL_ADMIN_PASSWORD: f10_admin_fixture
+      WORKER_POLL_INTERVAL: 100ms
+      F10_ACCEPTANCE_ORIGIN: http://127.0.0.1:3000
+      F10_ACCEPTANCE_CONFIRM: disposable
+      F10_ACCEPTANCE_DATABASE: f10_unused_test
+      F10_ACCEPTANCE_TARGET_PORT: "5432"
+      F10_ADMIN_PASSWORD: f10_admin_fixture
+      F10_USER_PASSWORD: f10_user_fixture
+      F10_TARGET_PASSWORD: f10_database_fixture
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Provision only disposable F10 databases
+        env:
+          PGPASSWORD: postgres_ci_password
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y postgresql-client
+          psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE platform_app LOGIN PASSWORD 'f10_database_fixture';
+          CREATE DATABASE f10_platform_test OWNER platform_app;
+          CREATE DATABASE f10_target_test OWNER platform_app;
+          CREATE DATABASE f10_failure_test OWNER platform_app;
+          CREATE DATABASE f10_unused_test OWNER platform_app;
+          CREATE DATABASE f10_resume_test OWNER platform_app;
+          CREATE DATABASE f10_compensate_test OWNER platform_app;
+          CREATE DATABASE f10_corrective_test OWNER platform_app;
+          SQL
+          csrf_key=$(openssl rand -hex 32)
+          credential_key=$(openssl rand -hex 32)
+          echo "::add-mask::$csrf_key"
+          echo "::add-mask::$credential_key"
+          echo "CSRF_AUTH_KEY=$csrf_key" >> "$GITHUB_ENV"
+          echo "DATABASE_CREDENTIAL_KEY=$credential_key" >> "$GITHUB_ENV"
+
+      - name: Build production runtime
+        run: |
+          go mod download
+          mkdir -p "$RUNNER_TEMP/f10-runtime"
+          go build -o "$RUNNER_TEMP/f10-runtime/web" ./cmd/web
+          go build -o "$RUNNER_TEMP/f10-runtime/worker" ./cmd/worker
+          npm --prefix frontend ci
+          npm --prefix frontend run build
+
+      - name: Start API, worker and Next
+        run: |
+          cd "$RUNNER_TEMP/f10-runtime"
+          ./web > web.log 2> web-spans.log & echo $! > web.pid
+          ./worker > worker.log 2> worker-spans.log & echo $! > worker.pid
+          cd "$GITHUB_WORKSPACE/frontend"
+          node node_modules/next/dist/bin/next start -p 3000 -H 127.0.0.1 > "$RUNNER_TEMP/f10-runtime/next.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/f10-runtime/next.pid"
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:3000/api/v1/csrf > /dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo 'Production acceptance runtime did not start.' >&2
+          exit 1
+
+      - name: Seed real approval and execution fixture
+        run: |
+          python3 scripts/seed-browser-fixture.py \
+            --origin "$F10_ACCEPTANCE_ORIGIN" --target-port 5432 \
+            --target-database f10_target_test --failure-database f10_failure_test \
+            --extra-history 55 --output "$RUNNER_TEMP/f10-runtime/fixture.json" \
+            --confirm-disposable
+          python3 scripts/seed-recovery-fixture.py \
+            --origin "$F10_ACCEPTANCE_ORIGIN" --target-port 5432 \
+            --output "$RUNNER_TEMP/f10-runtime/recovery.json" --confirm-disposable
+
+      - name: Run live component and API acceptance
+        run: |
+          export F10_ACCEPTANCE_FIXTURE="$RUNNER_TEMP/f10-runtime/fixture.json"
+          export F10_ACCEPTANCE_RECOVERY_FIXTURE="$RUNNER_TEMP/f10-runtime/recovery.json"
+          npm --prefix frontend run test:acceptance -- \
+            --reporter=default --reporter=json \
+            --outputFile="$RUNNER_TEMP/f10-runtime/acceptance.json"
+
+      - name: Preserve acceptance results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: spa-api-acceptance-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/f10-runtime/acceptance.json
+            ${{ runner.temp }}/f10-runtime/fixture.json
+            ${{ runner.temp }}/f10-runtime/recovery.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Stop only this job's runtime
+        if: always()
+        run: |
+          for service in web worker next; do
+            pid_file="$RUNNER_TEMP/f10-runtime/$service.pid"
+            if [ -f "$pid_file" ]; then
+              kill "$(cat "$pid_file")" 2>/dev/null || true
+            fi
+          done
