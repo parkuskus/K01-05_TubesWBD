@@ -1,0 +1,12 @@
+name: Teras Data Go and SPA security
+
+queries:
+  - uses: security-extended
+
+paths-ignore:
+  - frontend/node_modules
+  - frontend/.next
+  - frontend/out
+  - frontend/coverage
+  - frontend/playwright-report
+  - frontend/test-results
