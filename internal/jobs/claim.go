@@ -292,6 +292,9 @@ func (s *PostgresJobStore) ClaimNextDue(
 	if err := tx.Commit(); err != nil {
 		return ClaimedJob{}, fmt.Errorf("commit job claim: %w", err)
 	}
+	if wasExpiredRunning {
+		s.logExpiredAttemptHistory(ctx, candidate.ID, now)
+	}
 
 	return ClaimedJob{
 		Job:     claimedJob,

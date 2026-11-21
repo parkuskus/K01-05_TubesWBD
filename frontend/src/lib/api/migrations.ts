@@ -131,6 +131,21 @@ export type JobSummary = Pick<
 >;
 export type JobsPage = { jobs: JobSummary[]; next_cursor: string | null };
 export type HistoryEvent = {
+  record_id: string;
+  record_kind: "ATTEMPT" | "COMMIT";
+  event_time: string;
+  attempt_id?: string;
+  attempt_no?: number;
+  status: JobStatus;
+  attempt_status?: string;
+  sql_capture: "DISPATCHED" | "NOT_EXECUTED" | "UNKNOWN" | "LEGACY_UNVERIFIED" | "COMMIT_PROOF";
+  statements: { query: string; parameters: unknown[]; dispatched_at: string }[];
+  legacy_sql?: string;
+  error_code?: string;
+  started_at?: string;
+  finished_at?: string;
+  request_id: string;
+  plan_checksum: string;
   execution_id: string;
   job_id: string;
   migration_id: string;
@@ -141,7 +156,7 @@ export type HistoryEvent = {
   executed_sql: string;
   actor_id: string;
   reverts_execution_id: string;
-  committed_at: string;
+  committed_at?: string;
 };
 
 export type HistoryPage = {

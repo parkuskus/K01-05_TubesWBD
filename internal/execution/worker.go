@@ -240,13 +240,19 @@ func (w *Worker) ProcessOnce(ctx context.Context, slotWorkerID string) (processe
 		return false, err
 	}
 	ctx = telemetry.Extract(ctx, claimed.Job.TraceCarrier)
+	historyExecutionID := claimed.Job.ExecutionID
+	if claimed.Job.Direction == contracts.DirectionResume && claimed.Job.Plan.OriginExecutionID != "" {
+		historyExecutionID = claimed.Job.Plan.OriginExecutionID
+	}
 	ctx = telemetry.WithFields(ctx, telemetry.Fields{
 		ActorID: string(claimed.Job.ActorID), DatabaseID: string(claimed.Job.DatabaseID),
 		MigrationID: string(claimed.Job.Plan.MigrationID), RevisionID: string(claimed.Job.Plan.RevisionID),
-		JobID: string(claimed.Job.ID), ExecutionID: string(claimed.Job.ExecutionID),
+		JobID: string(claimed.Job.ID), ExecutionID: string(historyExecutionID),
 		AttemptID: string(claimed.Attempt.ID), Attempt: claimed.Attempt.AttemptNo,
 		Direction: string(claimed.Job.Direction),
+		Version:   claimed.Job.Plan.Version,
 	})
+	ctx = withAttemptAudit(ctx, w.cfg.Queue, claimed)
 	ctx, span := telemetry.StartSpan(ctx, "worker.attempt", trace.WithSpanKind(trace.SpanKindConsumer))
 	defer func() { telemetry.FinishSpan(span, processErr) }()
 	w.cfg.Logger.InfoContext(ctx, "worker.attempt.start", "worker_id", slotWorkerID, "status", "STARTED")
@@ -800,5 +806,3 @@ func (r *PlatformRevalidator) RevalidateAtBatchBoundary(ctx context.Context, pla
 	}
 	return nil
 }
-
-

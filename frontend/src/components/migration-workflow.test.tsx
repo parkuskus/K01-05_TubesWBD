@@ -539,6 +539,14 @@ it("uses server-filtered E1–E5 history before pagination and resets the cursor
   historyTest = true;
   params = new URLSearchParams({ cursor: "old-cursor" });
   const events: HistoryEvent[] = ["E1", "E2", "E3", "E4", "E5"].map((execution_id, index) => ({
+    record_id: `commit:${index}`,
+    record_kind: "COMMIT",
+    event_time: job.created_at,
+    status: "SUCCESS",
+    sql_capture: "COMMIT_PROOF",
+    statements: [],
+    request_id: `request-${index}`,
+    plan_checksum: "snapshot-checksum",
     execution_id,
     job_id: `j${index}`,
     migration_id: index === 0 ? "A" : index === 4 ? "C" : "B",
@@ -561,6 +569,7 @@ it("uses server-filtered E1–E5 history before pagination and resets the cursor
   );
   const { rerender } = mount(<HistoryWorkspace id="1" />);
   await screen.findByText(/v2 · Rollback · E3/);
+  expect(screen.getAllByLabelText("SQL pada catatan commit")).toHaveLength(5);
   await userEvent.click(screen.getByLabelText("Hide rollback"));
   expect(push).toHaveBeenCalledWith("/databases/1/history?hide_rollback=true", { scroll: false });
   params = new URLSearchParams({ hide_rollback: "true" });
@@ -842,4 +851,82 @@ it("preserves the original scope when requesting recovery from a later recovery 
   await waitFor(() => expect(push).toHaveBeenCalledWith("/operation-requests/req1"));
   const [, init] = fetcher.mock.calls.find(([, init]) => init.method === "POST")!;
   expect(JSON.parse(String(init.body)).origin_execution_id).toBe("E1");
+});
+
+it("keeps failed attempts with the same execution ID visible after successful retry and rollback", async () => {
+  historyTest = true;
+  const base: HistoryEvent = {
+    record_id: "attempt:failed",
+    record_kind: "ATTEMPT",
+    event_time: job.created_at,
+    attempt_id: "failed",
+    attempt_no: 1,
+    status: "FAILED",
+    attempt_status: "ROLLED_BACK",
+    sql_capture: "DISPATCHED",
+    statements: [],
+    request_id: "review-1",
+    plan_checksum: "frozen",
+    execution_id: "E2",
+    job_id: "j1",
+    migration_id: "B",
+    revision_id: "B:1",
+    version: "2",
+    direction: "APPLY",
+    mode: "NORMAL",
+    executed_sql: "SELECT 'failed SQL snapshot';",
+    actor_id: "original-actor",
+    reverts_execution_id: "",
+    started_at: job.created_at,
+    finished_at: job.created_at,
+    error_code: "40001",
+  };
+  const failedDown: HistoryEvent = {
+    ...base,
+    record_id: "attempt:down-failed",
+    attempt_id: "down-failed",
+    execution_id: "E3",
+    direction: "ROLLBACK",
+    executed_sql: "SELECT 'failed down snapshot';",
+  };
+  const events: HistoryEvent[] = [
+    base,
+    {
+      ...base,
+      record_id: "attempt:success",
+      attempt_id: "success",
+      attempt_no: 2,
+      status: "SUCCESS",
+      error_code: "",
+    },
+    failedDown,
+    {
+      ...failedDown,
+      record_id: "attempt:down-success",
+      attempt_id: "down-success",
+      status: "SUCCESS",
+      reverts_execution_id: "E2",
+      error_code: "",
+    },
+  ];
+  transport((path) =>
+    data({
+      events: path.includes("hide_rollback=true") ? [base, failedDown] : events,
+      next_cursor: null,
+    }),
+  );
+  const { rerender } = mount(<HistoryWorkspace id="1" />);
+  await screen.findByText("attempt:success");
+  expect(screen.getAllByLabelText("Snapshot SQL attempt")).toHaveLength(4);
+  await userEvent.click(screen.getByLabelText("Hide rollback"));
+  params = new URLSearchParams({ hide_rollback: "true" });
+  rerender(<HistoryWorkspace id="1" />);
+  await waitFor(() => expect(screen.queryByText("attempt:success")).toBeNull());
+  expect(await screen.findByText("attempt:failed")).toBeTruthy();
+  expect(screen.getByText("attempt:down-failed")).toBeTruthy();
+  expect(
+    screen
+      .getAllByLabelText("Snapshot SQL attempt")
+      .map((field) => (field as HTMLTextAreaElement).value),
+  ).toEqual([base.executed_sql, failedDown.executed_sql]);
 });

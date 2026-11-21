@@ -349,24 +349,32 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 					JobID       contracts.JobID              `json:"job_id"`
 					Direction   contracts.OperationDirection `json:"direction"`
 					SQL         string                       `json:"executed_sql"`
+					Status      contracts.JobStatus          `json:"status"`
 				} `json:"events"`
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
 			t.Fatal(err)
 		}
-		found := 0
+		foundSuccess, foundSQL := false, false
 		for _, event := range body.Data.Events {
-			if event.ExecutionID == executionID {
-				found++
-				if event.Direction != direction || event.JobID != jobID || event.SQL != batchInput.UpSQL {
-					t.Fatalf("batch history = %+v, want direction=%s job=%s with original SQL", event, direction, jobID)
+			if event.ExecutionID != executionID {
+				continue
+			}
+			if event.SQL != "" {
+				if !strings.Contains(event.SQL, "batch_recovery_rows") || !strings.Contains(event.SQL, "SET active=NOT active") {
+					t.Fatalf("batch audit lost actual scoped SQL: %+v", event)
 				}
+				foundSQL = true
+			}
+			if event.Status == contracts.JobStatusSuccess && event.JobID == jobID && event.Direction == direction {
+				foundSuccess = true
 			}
 		}
-		if found != 1 {
-			t.Fatalf("history entries for %s = %d, want 1", executionID, found)
+		if !foundSuccess || !foundSQL {
+			t.Fatalf("history lost successful recovery or attempted SQL for %s", executionID)
 		}
+
 	}
 	assertBatchHistory(partial.ExecutionID, resumed.JobID, contracts.DirectionResume)
 	run(batchBody.Data.Migration, contracts.DirectionRollback, activeHead.ExecutionID, "", contracts.JobStatusSuccess)
@@ -395,8 +403,26 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 	failed := create("Failed", "ALTER TABLE "+table+" ADD COLUMN active boolean;", "SELECT 1;")
 	run(failed, contracts.DirectionApply, activeHead.ExecutionID, "", contracts.JobStatusFailed)
 	w = request(admin, "GET", base+"/history?hide_rollback=false", nil, "", 200)
-	if strings.Contains(w.Body.String(), `"migration_id":"`+failed.ID+`"`) {
-		t.Fatal("failed attempt entered committed history")
+	var failedHistory struct {
+		Data struct {
+			Events []struct {
+				MigrationID string              `json:"migration_id"`
+				Status      contracts.JobStatus `json:"status"`
+				SQL         string              `json:"executed_sql"`
+			} `json:"events"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &failedHistory); err != nil {
+		t.Fatal(err)
+	}
+	foundFailed := false
+	for _, event := range failedHistory.Data.Events {
+		if event.MigrationID == failed.ID && event.Status == contracts.JobStatusFailed && event.SQL == failed.UpSQL {
+			foundFailed = true
+		}
+	}
+	if !foundFailed {
+		t.Fatal("failed attempt missing from all-attempt history")
 	}
 	request(admin, "PATCH", base+"/migrations/"+failed.ID, map[string]any{"expected_revision": 1, "title": "Replace SQL", "up_sql": "SELECT 2", "down_sql": "SELECT 3", "mode": "NORMAL"}, "", 409)
 	request(viewerID, "POST", base+"/migrations", definition.Input{Title: "Forbidden", UpSQL: "SELECT 1", DownSQL: "SELECT 2", Mode: "NORMAL", BatchPlan: json.RawMessage(`{}`)}, "", 403)
@@ -424,6 +450,24 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	baselineRecords := map[bool]map[string]bool{}
+	for _, hide := range []bool{false, true} {
+		w := request(viewerID, "GET", fmt.Sprintf("%s/history?hide_rollback=%t", base, hide), nil, "", 200)
+		var body struct {
+			Data struct {
+				Events []struct {
+					RecordID string `json:"record_id"`
+				} `json:"events"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		baselineRecords[hide] = map[string]bool{}
+		for _, e := range body.Data.Events {
+			baselineRecords[hide][e.RecordID] = true
+		}
+	}
 	insertHistory := func(executionID, migrationID, direction, origin string, at time.Time) {
 		t.Helper()
 		_, err := target.ExecContext(ctx, `INSERT INTO if3110_platform.migration_history_v2(execution_id,job_id,request_id,migration_id,revision_id,version,direction,mode,executed_sql,plan_checksum,actor_id,reverts_execution_id,committed_at) VALUES($1,'paging-job','paging-request',$2,'paging:1',$7,$3,'NORMAL','SELECT 1','paging-checksum',$4,$5,$6)`, executionID, migrationID, direction, string(admin), origin, at, activeHead.Version+1)
@@ -439,7 +483,7 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 	insertHistory("paging-rollback", "9001", "ROLLBACK", "paging-original", pageBase.Add(time.Minute))
 	for _, hide := range []bool{false, true} {
 		cursor := ""
-		seen := map[contracts.ExecutionID]bool{}
+		seen := map[string]bool{}
 		for pageNo := 0; pageNo < 3; pageNo++ {
 			path := fmt.Sprintf("%s/history?hide_rollback=%t", base, hide)
 			if cursor != "" {
@@ -450,6 +494,7 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 				Data struct {
 					Events []struct {
 						ExecutionID contracts.ExecutionID `json:"execution_id"`
+						RecordID    string                `json:"record_id"`
 					} `json:"events"`
 					NextCursor string `json:"next_cursor"`
 					Head       struct {
@@ -465,22 +510,27 @@ func TestPostgresMigrationWorkflowAPI(t *testing.T) {
 				t.Fatalf("paging metadata changed: %s", w.Body.String())
 			}
 			for _, e := range body.Data.Events {
-				if seen[e.ExecutionID] {
-					t.Fatalf("duplicate event %s", e.ExecutionID)
+				if seen[e.RecordID] {
+					t.Fatalf("duplicate event %s", e.RecordID)
 				}
 				if hide && (e.ExecutionID == "paging-original" || e.ExecutionID == "paging-rollback") {
 					t.Fatal("cross-page rollback pair visible")
 				}
-				seen[e.ExecutionID] = true
+				seen[e.RecordID] = true
 			}
 			cursor = body.Data.NextCursor
 			if cursor == "" {
 				break
 			}
 		}
-		want := 70
+		want := len(baselineRecords[hide]) + 57
 		if hide {
-			want = 60
+			want -= 2
+		}
+		for recordID := range baselineRecords[hide] {
+			if !seen[recordID] {
+				t.Fatalf("pagination lost %s", recordID)
+			}
 		}
 		if len(seen) != want || cursor != "" {
 			t.Fatalf("paging count=%d want=%d; cursor=%q", len(seen), want, cursor)
