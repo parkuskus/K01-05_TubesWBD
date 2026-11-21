@@ -11,6 +11,10 @@ import (
 
 const redacted = "[REDACTED]"
 
+// MigrationSQLSnapshot permits exact migration SQL only at the explicit audit
+// field. It must never be used for connection configuration or general queries.
+type MigrationSQLSnapshot string
+
 func NewLogger(output io.Writer) *slog.Logger {
 	return slog.New(&contextHandler{next: slog.NewJSONHandler(output, &slog.HandlerOptions{
 		ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
@@ -59,6 +63,12 @@ func (h *contextHandler) WithGroup(name string) slog.Handler {
 
 func redactAttr(attr slog.Attr) slog.Attr {
 	key := strings.ToLower(attr.Key)
+	if key == "migration_sql_snapshot" {
+		if snapshot, ok := attr.Value.Any().(MigrationSQLSnapshot); ok {
+			return slog.String(attr.Key, string(snapshot))
+		}
+		return slog.String(attr.Key, redacted)
+	}
 	if key == "parameter_count" && attr.Value.Kind() == slog.KindInt64 {
 		return attr
 	}

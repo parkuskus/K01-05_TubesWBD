@@ -16,9 +16,11 @@ import (
 )
 
 func (w *Worker) completeAttempt(ctx context.Context, input jobs.CompleteAttemptInput) (jobs.Job, jobs.JobAttempt, error) {
+	input.ExecutedSQL = attemptedSQL(ctx, input.ExecutedSQL)
 	attemptSpan := trace.SpanFromContext(ctx)
 	ctx, span := telemetry.StartSpan(ctx, "worker.complete")
 	job, attempt, err := w.cfg.Queue.CompleteAttempt(ctx, input)
+	started, finished := attemptLogTimes(ctx, attempt)
 	outcome := err
 	if outcome == nil && input.JobStatus != contracts.JobStatusSuccess {
 		outcome = errors.New("attempt did not succeed")
@@ -29,19 +31,28 @@ func (w *Worker) completeAttempt(ctx context.Context, input jobs.CompleteAttempt
 	}
 	w.cfg.Logger.Log(ctx, level, "worker.attempt.result", "status", string(input.JobStatus),
 		"persisted", err == nil, "error_code", input.ErrorCode, "error", err,
-		"executed_sql", telemetry.RedactSQL(input.ExecutedSQL), "committed_batches", input.CommittedBatches, "committed_rows", input.CommittedRows)
+		"migration_sql_snapshot", telemetry.MigrationSQLSnapshot(input.ExecutedSQL),
+		"attempt_status", string(input.AttemptStatus), "started_at", started, "finished_at", finished,
+		"committed_batches", input.CommittedBatches, "committed_rows", input.CommittedRows)
 	telemetry.FinishSpan(span, outcome)
 	telemetry.RecordError(attemptSpan, outcome)
 	return job, attempt, err
 }
 
 func (w *Worker) scheduleRetry(ctx context.Context, input jobs.ScheduleRetryInput) (jobs.Job, jobs.JobAttempt, error) {
+	input.ExecutedSQL = attemptedSQL(ctx, input.ExecutedSQL)
 	attemptSpan := trace.SpanFromContext(ctx)
 	ctx, span := telemetry.StartSpan(ctx, "worker.retry")
 	job, attempt, err := w.cfg.Queue.ScheduleRetry(ctx, input)
-	w.cfg.Logger.WarnContext(ctx, "worker.retry.result", "status", string(job.Status), "persisted", err == nil,
+	started, finished := attemptLogTimes(ctx, attempt)
+	status := contracts.JobStatusFailed
+	if input.AttemptStatus == contracts.AttemptStatusUnknown {
+		status = contracts.JobStatusUnknown
+	}
+	w.cfg.Logger.WarnContext(ctx, "worker.retry.result", "status", string(status), "job_status", string(job.Status), "persisted", err == nil,
 		"error_code", input.ErrorCode, "error", err, "retry_count", job.RetryCount, "available_at", job.AvailableAt,
-		"executed_sql", telemetry.RedactSQL(input.ExecutedSQL))
+		"migration_sql_snapshot", telemetry.MigrationSQLSnapshot(input.ExecutedSQL),
+		"attempt_status", string(input.AttemptStatus), "started_at", started, "finished_at", finished)
 	telemetry.FinishSpan(span, err)
 	telemetry.RecordError(attemptSpan, errors.New("attempt requires retry"))
 	return job, attempt, err
@@ -113,6 +124,13 @@ func execUserSQLWithTelemetry(
 	query string,
 	args ...any,
 ) (sql.Result, int64, error) {
+	if err := recordSQLDispatch(ctx, query, args); err != nil {
+		return nil, 0, err
+	}
+	// Only migration dispatch uses the exact snapshot field. General SQL and
+	// platform telemetry retain their existing literal/credential redaction.
+	slog.InfoContext(ctx, "migration.sql.dispatch", "status", "DISPATCHED",
+		"migration_sql_snapshot", telemetry.MigrationSQLSnapshot(query))
 	redactedQuery := telemetry.RedactSQL(query)
 	started := time.Now()
 	sqlCtx, span := telemetry.StartSpan(

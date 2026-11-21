@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 )
 
 type ExecutionJobs interface {
+	contracts.AttemptHistoryReader
 	GetByID(context.Context, contracts.JobID) (jobs.Job, error)
 	ListJobAttempts(context.Context, contracts.JobID) ([]contracts.JobAttemptSummary, error)
 	ListDatabaseJobsPage(context.Context, contracts.DatabaseID, time.Time, contracts.JobID, int) ([]contracts.JobSummary, error)
@@ -76,7 +78,22 @@ type historyJSON struct {
 	ExecutedSQL        string                       `json:"executed_sql"`
 	ActorID            contracts.UserID             `json:"actor_id"`
 	RevertsExecutionID contracts.ExecutionID        `json:"reverts_execution_id"`
-	CommittedAt        time.Time                    `json:"committed_at"`
+	CommittedAt        *time.Time                   `json:"committed_at,omitempty"`
+	RecordID           string                       `json:"record_id"`
+	RecordKind         string                       `json:"record_kind"`
+	EventTime          time.Time                    `json:"event_time"`
+	AttemptID          contracts.AttemptID          `json:"attempt_id,omitempty"`
+	AttemptNo          int                          `json:"attempt_no,omitempty"`
+	Status             contracts.JobStatus          `json:"status"`
+	AttemptStatus      contracts.AttemptStatus      `json:"attempt_status,omitempty"`
+	SQLCapture         string                       `json:"sql_capture"`
+	Statements         json.RawMessage              `json:"statements"`
+	LegacySQL          string                       `json:"legacy_sql,omitempty"`
+	ErrorCode          string                       `json:"error_code,omitempty"`
+	StartedAt          *time.Time                   `json:"started_at,omitempty"`
+	FinishedAt         *time.Time                   `json:"finished_at,omitempty"`
+	PlanChecksum       string                       `json:"plan_checksum"`
+	RequestID          contracts.OperationRequestID `json:"request_id"`
 }
 
 func (h *executionHandler) serve(w http.ResponseWriter, r *http.Request) {
@@ -279,7 +296,7 @@ func (h *executionHandler) history(w http.ResponseWriter, r *http.Request, id co
 	var cursor historyCursor
 	if token := query.Get("cursor"); token != "" {
 		cursor, err = decodeHistoryCursor(token)
-		if err != nil || !strings.HasPrefix(cursor.RecordID, "commit:") {
+		if err != nil {
 			WriteError(w, 400, "INVALID_REQUEST", "Cursor history tidak valid.")
 			return
 		}
@@ -294,22 +311,80 @@ func (h *executionHandler) history(w http.ResponseWriter, r *http.Request, id co
 		h.fail(w, err)
 		return
 	}
-	events, err := h.evidence.ListCommitHistoryPage(r.Context(), id, cursor.EventTime, cursor.RecordID, limit+1, hide)
+	attempts, err := h.jobs.ListAttemptHistoryPage(r.Context(), id, cursor.EventTime, cursor.RecordID, limit+1, hide)
 	if err != nil {
 		h.fail(w, err)
 		return
 	}
-	var next *string
-	if len(events) > limit {
-		events = events[:limit]
+	out := make([]historyJSON, 0, len(attempts)+limit+1)
+	for _, a := range attempts {
+		out = append(out, historyJSON{
+			RecordID: "attempt:" + string(a.AttemptID), RecordKind: "ATTEMPT", EventTime: a.FinishedAt,
+			AttemptID: a.AttemptID, AttemptNo: a.AttemptNo, ExecutionID: a.ExecutionID, JobID: a.JobID,
+			MigrationID: a.MigrationID, RevisionID: a.RevisionID, Version: a.Version, Direction: a.Direction,
+			Mode: a.Mode, ExecutedSQL: a.ExecutedSQL, ActorID: a.ActorID, RevertsExecutionID: a.RevertsExecutionID,
+			Status: a.Status, AttemptStatus: a.AttemptStatus, SQLCapture: a.SQLCapture, Statements: a.Statements,
+			LegacySQL: a.LegacySQL, ErrorCode: safeAttemptErrorCode(a.ErrorCode), StartedAt: &a.StartedAt,
+			FinishedAt: &a.FinishedAt, PlanChecksum: a.PlanChecksum, RequestID: a.RequestID,
+		})
+	}
+	// Read legacy/unreconciled target commits in bounded pages. New finalized
+	// successes are already in the attempt stream. Refill after deduplication,
+	// otherwise a page of suppressed commits could hide later legacy records.
+	commitCursor := cursor
+	commitCount := 0
+	for commitCount < limit+1 {
+		events, err := h.evidence.ListCommitHistoryPage(r.Context(), id, commitCursor.EventTime, commitCursor.RecordID, limit+1, hide)
+		if err != nil {
+			h.fail(w, err)
+			return
+		}
+		ids := make([]contracts.JobID, 0, len(events))
+		for _, e := range events {
+			ids = append(ids, e.JobID)
+		}
+		recorded, err := h.jobs.RecordedHistoryJobs(r.Context(), id, ids)
+		if err != nil {
+			h.fail(w, err)
+			return
+		}
+		for _, event := range events {
+			if recorded[event.JobID] {
+				continue
+			}
+			out = append(out, historyJSON{ExecutionID: event.ExecutionID, JobID: event.JobID, MigrationID: event.MigrationID,
+				RevisionID: event.RevisionID, Version: strconv.FormatInt(event.Version, 10), Direction: event.Direction,
+				Mode: event.Mode, ExecutedSQL: event.ExecutedSQL, ActorID: event.ActorID, RevertsExecutionID: event.RevertsExecutionID,
+				CommittedAt: &event.CommittedAt, RecordID: "commit:" + strconv.FormatInt(event.ID, 10), RecordKind: "COMMIT",
+				EventTime: event.CommittedAt, Status: contracts.JobStatusSuccess, SQLCapture: "COMMIT_PROOF", Statements: json.RawMessage(`[]`),
+				PlanChecksum: event.PlanChecksum, RequestID: event.RequestID})
+			commitCount++
+		}
+		if len(events) < limit+1 {
+			break
+		}
 		last := events[len(events)-1]
-		data, _ := json.Marshal(historyCursor{last.CommittedAt, "commit:" + strconv.FormatInt(last.ID, 10)})
+		// Once target commits pass the last candidate attempt, later commits
+		// cannot enter this page. Avoid scanning the remaining ledger merely
+		// to discard successes already represented by attempt audit records.
+		if len(attempts) >= limit+1 && !last.CommittedAt.Before(attempts[limit].FinishedAt) {
+			break
+		}
+		commitCursor = historyCursor{last.CommittedAt, "commit:" + strconv.FormatInt(last.ID, 10)}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].EventTime.Equal(out[j].EventTime) {
+			return out[i].RecordID < out[j].RecordID
+		}
+		return out[i].EventTime.Before(out[j].EventTime)
+	})
+	var next *string
+	if len(out) > limit {
+		out = out[:limit]
+		last := out[len(out)-1]
+		data, _ := json.Marshal(historyCursor{last.EventTime, last.RecordID})
 		token := base64.RawURLEncoding.EncodeToString(data)
 		next = &token
-	}
-	out := make([]historyJSON, 0, len(events))
-	for _, event := range events {
-		out = append(out, historyJSON{event.ExecutionID, event.JobID, event.MigrationID, event.RevisionID, strconv.FormatInt(event.Version, 10), event.Direction, event.Mode, event.ExecutedSQL, event.ActorID, event.RevertsExecutionID, event.CommittedAt})
 	}
 	writeData(w, struct {
 		Events          []historyJSON                    `json:"events"`

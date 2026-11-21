@@ -1,9 +1,39 @@
 package telemetry
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 )
+
+func TestMigrationAuditSQLKeepsSnapshotAndOtherFieldsStayRedacted(t *testing.T) {
+	var output bytes.Buffer
+	query := "SELECT 'literal'; -- exact snapshot\n" + strings.Repeat(" ", 5000)
+	NewLogger(&output).InfoContext(context.Background(), "migration.audit", "migration_sql_snapshot", MigrationSQLSnapshot(query),
+		"query", query, "password", "connection-password", "encryption_key", "encryption-secret", "cookie", "session-cookie", "session", "session-value")
+	var entry map[string]any
+	if err := json.Unmarshal(output.Bytes(), &entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry["migration_sql_snapshot"] != query {
+		t.Fatal("audit SQL was changed or truncated")
+	}
+	for _, key := range []string{"password", "encryption_key", "cookie", "session"} {
+		if entry[key] != redacted {
+			t.Fatalf("%s was not redacted", key)
+		}
+	}
+	if strings.Contains(entry["query"].(string), "literal") {
+		t.Fatal("general query redaction changed")
+	}
+	output.Reset()
+	NewLogger(&output).Info("untyped", "migration_sql_snapshot", query)
+	if strings.Contains(output.String(), "literal") {
+		t.Fatal("untyped audit field bypassed redaction")
+	}
+}
 
 func TestRedactSQL(t *testing.T) {
 	for _, tc := range []struct{ name, query, want string }{

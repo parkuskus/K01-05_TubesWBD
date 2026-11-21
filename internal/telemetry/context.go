@@ -24,6 +24,7 @@ type Fields struct {
 	Direction   string
 	Attempt     int
 	Batch       int
+	Version     int64
 }
 
 type fieldsKey struct{}
@@ -50,6 +51,9 @@ func WithFields(ctx context.Context, fields Fields) context.Context {
 	if fields.Batch > 0 {
 		previous.Batch = fields.Batch
 	}
+	if fields.Version > 0 {
+		previous.Version = fields.Version
+	}
 	return context.WithValue(ctx, fieldsKey{}, previous)
 }
 
@@ -74,6 +78,9 @@ func (f Fields) attrs() []slog.Attr {
 	}
 	if f.Batch > 0 {
 		attrs = append(attrs, slog.Int("batch", f.Batch))
+	}
+	if f.Version > 0 {
+		attrs = append(attrs, slog.Int64("version", f.Version))
 	}
 	return attrs
 }

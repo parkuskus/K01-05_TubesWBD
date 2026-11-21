@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"io/fs"
 	"net/url"
 	"os"
@@ -30,7 +31,7 @@ func TestPostgresUpgradeRetainsExistingPlatformData(t *testing.T) {
 	}
 	adminDB := stdlib.OpenDB(*config)
 	t.Cleanup(func() { _ = adminDB.Close() })
-	for _, previous := range []string{"0007", "0012", "0014"} {
+	for _, previous := range []string{"0007", "0012", "0014", "0020"} {
 		t.Run(previous, func(t *testing.T) {
 			var suffix [8]byte
 			if _, err := rand.Read(suffix[:]); err != nil {
@@ -88,13 +89,32 @@ func TestPostgresUpgradeRetainsExistingPlatformData(t *testing.T) {
 				t.Fatal(err)
 			}
 			beforePolicy := int64(1)
-			if previous == "0014" {
+			if previous >= "0014" {
 				if err := db.QueryRowContext(ctx, `SELECT version FROM platform_policy_version WHERE id=true`).Scan(&beforePolicy); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if previous == "0020" {
+				if _, err := db.ExecContext(ctx, `INSERT INTO jobs(id,request_id,execution_id,database_id,direction,mode,status,actor_id,idempotency_key,idempotency_hash,plan_payload)
+				 VALUES('legacy-job','legacy-request','legacy-execution',$1,'APPLY','NORMAL','FAILED',$2,'legacy-key',repeat('a',64),'{"MigrationID":"1","RevisionID":"1:1","Version":1}');`, fmt.Sprint(databaseID), fmt.Sprint(userID)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO job_attempts(id,job_id,execution_id,attempt_no,worker_id,status,executed_sql,finished_at)
+				 VALUES('legacy-attempt','legacy-job','legacy-execution',1,'old-worker','FAILED','SELECT ''possibly only planned'';',now())`); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if err := Apply(ctx, db); err != nil {
 				t.Fatalf("upgrade failed: %v", err)
+			}
+			if previous == "0020" {
+				var sqlText, legacy, capture string
+				if err := db.QueryRowContext(ctx, `SELECT executed_sql,legacy_sql,sql_capture FROM migration_attempt_history WHERE attempt_id='legacy-attempt'`).Scan(&sqlText, &legacy, &capture); err != nil {
+					t.Fatal(err)
+				}
+				if sqlText != "" || legacy != "SELECT 'possibly only planned';" || capture != "LEGACY_UNVERIFIED" {
+					t.Fatalf("legacy history invented a snapshot: %q %q %q", sqlText, legacy, capture)
+				}
 			}
 			if err := VerifyUpToDate(ctx, db); err != nil {
 				t.Fatalf("upgraded schema not current: %v", err)

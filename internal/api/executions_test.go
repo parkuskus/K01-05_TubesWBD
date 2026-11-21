@@ -29,6 +29,14 @@ type executionFixture struct {
 	attempts []contracts.JobAttemptSummary
 }
 
+func (f *executionFixture) ListAttemptHistoryPage(context.Context, contracts.DatabaseID, time.Time, string, int, bool) ([]contracts.AttemptHistory, error) {
+	f.reads++
+	return []contracts.AttemptHistory{}, f.err
+}
+func (f *executionFixture) RecordedHistoryJobs(context.Context, contracts.DatabaseID, []contracts.JobID) (map[contracts.JobID]bool, error) {
+	return map[contracts.JobID]bool{}, f.err
+}
+
 func (f *executionFixture) RequirePlatformAdmin(context.Context, contracts.UserID) error { return nil }
 func (f *executionFixture) RequireDatabaseAccess(_ context.Context, _ contracts.UserID, _ contracts.DatabaseID, action contracts.DatabaseAction) error {
 	if !f.level.Allows(action) {
