@@ -454,6 +454,12 @@ func (e *BatchExecutor) runSingleDownBatchTx(
 		return 0, contracts.JobStatusPartiallyReverted, extractSQLState(err, "COMPENSATE_UPDATE_CHECKPOINT_ERROR"), SanitizeExecutionError(err)
 	}
 
+	// Protect the partially reverted target in the same transaction as the
+	// reverse data/proof/checkpoint. The worker may die before receiving COMMIT.
+	if err := SetTargetMigrationGate(ctx, tx, originID, contracts.GateReasonPartiallyReverted); err != nil {
+		return 0, contracts.JobStatusPartiallyReverted, extractSQLState(err, "COMPENSATE_UPDATE_GATE_ERROR"), SanitizeExecutionError(err)
+	}
+
 	// 5. Commit this reverse batch transaction!
 	if err := commitTxWithTelemetry(ctx, tx, scopedDownSQL, affected); err != nil {
 		if ClassifyCommitError(err) == ErrorCategoryUnknownCommit {

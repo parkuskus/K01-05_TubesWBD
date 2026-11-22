@@ -550,6 +550,7 @@ func (w *Worker) revalidateUnderLock(
 	if currentHead.UnresolvedReason != "" {
 		isRecovery := (plan.Direction == contracts.DirectionResume ||
 			plan.Direction == contracts.DirectionCompensate ||
+			(plan.Direction == contracts.DirectionRollback && currentHead.UnresolvedReason == contracts.GateReasonPartiallyReverted && currentHead.ExecutionID == plan.OriginExecutionID) ||
 			((plan.Direction == contracts.DirectionApply || plan.Direction == contracts.DirectionForward) && plan.OriginExecutionID != "")) &&
 			(currentHead.UnresolvedReason == contracts.GateReasonPartial || currentHead.UnresolvedReason == contracts.GateReasonPartiallyReverted) &&
 			(currentHead.UnresolvedExecutionID == "" || currentHead.UnresolvedExecutionID == plan.OriginExecutionID)
@@ -721,6 +722,7 @@ func (r *PlatformRevalidator) Revalidate(
 		if exists {
 			isRecovery := (plan.Direction == contracts.DirectionResume ||
 				plan.Direction == contracts.DirectionCompensate ||
+				(plan.Direction == contracts.DirectionRollback && gateRec.Reason == contracts.GateReasonPartiallyReverted && currentHead.ExecutionID == plan.OriginExecutionID) ||
 				((plan.Direction == contracts.DirectionApply || plan.Direction == contracts.DirectionForward) && plan.OriginExecutionID != "")) &&
 				(gateRec.Reason == contracts.GateReasonPartial || gateRec.Reason == contracts.GateReasonPartiallyReverted) &&
 				(gateRec.ExecutionID == "" || gateRec.ExecutionID == plan.OriginExecutionID)
