@@ -19,6 +19,7 @@ import (
 
 type ExecutionJobs interface {
 	contracts.AttemptHistoryReader
+	ImportedLegacyExecutions(context.Context, contracts.DatabaseID, []contracts.ExecutionID) (map[contracts.ExecutionID]bool, error)
 	FailedForwardOrigins(context.Context, contracts.DatabaseID, int64, contracts.ExecutionID) (map[string]contracts.ExecutionID, error)
 	GetByID(context.Context, contracts.JobID) (jobs.Job, error)
 	ListJobAttempts(context.Context, contracts.JobID) ([]contracts.JobAttemptSummary, error)
@@ -349,10 +350,17 @@ func (h *executionHandler) history(w http.ResponseWriter, r *http.Request, id co
 			return
 		}
 		ids := make([]contracts.JobID, 0, len(events))
+		executionIDs := make([]contracts.ExecutionID, 0, len(events))
 		for _, e := range events {
 			ids = append(ids, e.JobID)
+			executionIDs = append(executionIDs, e.ExecutionID)
 		}
 		recorded, err := h.jobs.RecordedHistoryJobs(r.Context(), id, ids)
+		if err != nil {
+			h.fail(w, err)
+			return
+		}
+		imported, err := h.jobs.ImportedLegacyExecutions(r.Context(), id, executionIDs)
 		if err != nil {
 			h.fail(w, err)
 			return
@@ -361,12 +369,17 @@ func (h *executionHandler) history(w http.ResponseWriter, r *http.Request, id co
 			if recorded[event.JobID] {
 				continue
 			}
-			out = append(out, historyJSON{ExecutionID: event.ExecutionID, JobID: event.JobID, MigrationID: event.MigrationID,
+			record := historyJSON{ExecutionID: event.ExecutionID, JobID: event.JobID, MigrationID: event.MigrationID,
 				RevisionID: event.RevisionID, Version: strconv.FormatInt(event.Version, 10), Direction: event.Direction,
 				Mode: event.Mode, ExecutedSQL: event.ExecutedSQL, ActorID: event.ActorID, RevertsExecutionID: event.RevertsExecutionID,
 				CommittedAt: &event.CommittedAt, RecordID: "commit:" + strconv.FormatInt(event.ID, 10), RecordKind: "COMMIT",
 				EventTime: event.CommittedAt, Status: contracts.JobStatusSuccess, SQLCapture: "COMMIT_PROOF", Statements: json.RawMessage(`[]`),
-				PlanChecksum: event.PlanChecksum, RequestID: event.RequestID})
+				PlanChecksum: event.PlanChecksum, RequestID: event.RequestID}
+			if imported[event.ExecutionID] {
+				record.SQLCapture = "LEGACY_UNVERIFIED"
+				record.LegacySQL, record.ExecutedSQL = record.ExecutedSQL, ""
+			}
+			out = append(out, record)
 			commitCount++
 		}
 		if len(events) < limit+1 {

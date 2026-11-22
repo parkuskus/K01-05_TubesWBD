@@ -28,6 +28,7 @@ type executionFixture struct {
 	listed        []contracts.JobSummary
 	attempts      []contracts.JobAttemptSummary
 	failedOrigins map[string]contracts.ExecutionID
+	imported      map[contracts.ExecutionID]bool
 }
 
 func (f *executionFixture) FailedForwardOrigins(context.Context, contracts.DatabaseID, int64, contracts.ExecutionID) (map[string]contracts.ExecutionID, error) {
@@ -44,6 +45,10 @@ func (f *executionFixture) ListAttemptHistoryPage(context.Context, contracts.Dat
 }
 func (f *executionFixture) RecordedHistoryJobs(context.Context, contracts.DatabaseID, []contracts.JobID) (map[contracts.JobID]bool, error) {
 	return map[contracts.JobID]bool{}, f.err
+}
+
+func (f *executionFixture) ImportedLegacyExecutions(context.Context, contracts.DatabaseID, []contracts.ExecutionID) (map[contracts.ExecutionID]bool, error) {
+	return f.imported, f.err
 }
 
 func (f *executionFixture) RequirePlatformAdmin(context.Context, contracts.UserID) error { return nil }
@@ -187,6 +192,30 @@ func TestExecutionAPIExposesFailedOriginsOnlyWithoutRecoveryGate(t *testing.T) {
 		if (body.Data.Origins["11"] == "failed-up") != (reason == "") {
 			t.Fatalf("gate %s exposed wrong forward origin: %s", reason, w.Body.String())
 		}
+	}
+}
+
+func TestExecutionAPIUsesMappingRatherThanIDPrefixForImportedSQL(t *testing.T) {
+	f := &executionFixture{level: contracts.AccessViewOnly, imported: map[contracts.ExecutionID]bool{"mapped-source": true}, events: []contracts.CommitHistoryEvent{
+		{ID: 1, ExecutionID: "mapped-source", ExecutedSQL: "SELECT 'legacy source'"},
+		{ID: 2, ExecutionID: "legacy-unmapped", ExecutedSQL: "SELECT 'committed source'"},
+	}}
+	h := executionAPI(t, f, &testSessions{user: "1"})
+	w := executionGET(h, "/api/v1/databases/2/history")
+	var body struct {
+		Data struct {
+			Events []historyJSON `json:"events"`
+		} `json:"data"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil || len(body.Data.Events) != 2 {
+		t.Fatal(w.Body.String())
+	}
+	legacy, committed := body.Data.Events[0], body.Data.Events[1]
+	if legacy.SQLCapture != "LEGACY_UNVERIFIED" || legacy.ExecutedSQL != "" || legacy.LegacySQL != f.events[0].ExecutedSQL || legacy.AttemptID != "" {
+		t.Fatalf("imported SQL became an executed snapshot: %+v", legacy)
+	}
+	if committed.SQLCapture != "COMMIT_PROOF" || committed.ExecutedSQL != f.events[1].ExecutedSQL || committed.LegacySQL != "" {
+		t.Fatalf("unmapped commit changed: %+v", committed)
 	}
 }
 
