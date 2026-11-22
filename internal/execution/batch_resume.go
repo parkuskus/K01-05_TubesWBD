@@ -189,6 +189,11 @@ func (e *BatchExecutor) ExecuteBatchResume(ctx context.Context, env ExecutionEnv
 			ErrorMessage:  ErrNoPartialBatchToResume.Error(),
 		}, nil
 	}
+	// Older interrupted compensation can leave a stale PARTIAL/empty gate.
+	// The durable reverse checkpoint also forbids continuing the forward path.
+	if ckpt.CompensatedBatches > 0 || ckpt.Phase == CommitPhaseBatchDown {
+		return ExecutionResult{JobStatus: contracts.JobStatusBlocked, AttemptStatus: contracts.AttemptStatusRolledBack, ErrorCode: "EXECUTION_GATE_BLOCKED", ErrorMessage: "cannot resume forward after batch compensation has started"}, nil
+	}
 
 	// Delegate to ExecuteBatchUp, which reads the existing frozen scope and
 	// checkpoint for originID and continues from WHERE row_id > ckpt.LastCursor
@@ -199,4 +204,3 @@ func (e *BatchExecutor) ExecuteBatchResume(ctx context.Context, env ExecutionEnv
 	}
 	return res, execErr
 }
-

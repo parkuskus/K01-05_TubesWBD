@@ -10,6 +10,28 @@ import (
 	"if3110.local/db-platform/internal/contracts"
 )
 
+func TestBatchResumeRejectsCompensatedCheckpointWithStaleGate(t *testing.T) {
+	for _, reason := range []contracts.GateReason{"", contracts.GateReasonPartial} {
+		t.Run(string(reason), func(t *testing.T) {
+			engine := newFakeBatchEngineDB(map[int64]string{10: "MIGRATED", 20: "PENDING"})
+			engine.schemaReady = true
+			engine.head.UnresolvedReason, engine.head.UnresolvedExecutionID = reason, "exec-batch-1"
+			engine.checkpoints["exec-batch-1"] = BatchCheckpointRecord{ExecutionID: "exec-batch-1", Phase: CommitPhaseBatchDown, TotalRows: 2, CommittedBatches: 2, CommittedRows: 2, LastCursor: 20, CompensatedBatches: 1, LastCompensatedBatch: 2}
+			db := sql.OpenDB(fakeBatchEngineConnector{db: engine})
+			t.Cleanup(func() { _ = db.Close() })
+			conn, err := db.Conn(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			result, err := NewBatchExecutor(nil, nil).Execute(context.Background(), buildExecutionEnv(conn, sampleBatchPlan(contracts.DirectionResume), "legacy-resume", "legacy-resume-attempt"))
+			if err != nil || result.JobStatus != contracts.JobStatusBlocked || result.ErrorCode != "EXECUTION_GATE_BLOCKED" || engine.txCommitCount != 0 {
+				t.Fatalf("compensated checkpoint accepted for forward resume: %+v %v", result, err)
+			}
+		})
+	}
+}
+
 // TestBatchPartialFailureKeepsCommittedBatchesAndSetsPartialGate verifies BATCH-01:
 // When batch 2 fails:
 //  1. Batch 1 remains committed in the target database (rows 10 and 20 stay MIGRATED).

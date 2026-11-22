@@ -612,6 +612,9 @@ func (s *Service) Revalidate(ctx context.Context, plan contracts.ExecutionPlan, 
 	}
 	isRecovery := plan.Direction == contracts.DirectionResume ||
 		plan.Direction == contracts.DirectionCompensate ||
+		// A claimed rollback may retry its own reverse checkpoint. Initial
+		// rollback planning still requires a clean, matching active head.
+		(plan.Direction == contracts.DirectionRollback && currentHead.UnresolvedReason == contracts.GateReasonPartiallyReverted && currentHead.ExecutionID == plan.OriginExecutionID) ||
 		((plan.Direction == contracts.DirectionApply || plan.Direction == contracts.DirectionForward) &&
 			plan.OriginExecutionID != "" &&
 			(currentHead.UnresolvedReason == contracts.GateReasonPartial || currentHead.UnresolvedReason == contracts.GateReasonPartiallyReverted))
