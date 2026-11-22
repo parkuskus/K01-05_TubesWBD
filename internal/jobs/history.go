@@ -135,3 +135,31 @@ func (s *PostgresJobStore) RecordedHistoryJobs(ctx context.Context, databaseID c
 	}
 	return found, rows.Err()
 }
+
+// ImportedLegacyExecutions identifies baselines attested by M1 APPLIED rows.
+// Their stored SQL is source text, not a captured M2 SQL dispatch. Include
+// PREPARED mappings: target commit can precede the final platform marker.
+func (s *PostgresJobStore) ImportedLegacyExecutions(ctx context.Context, databaseID contracts.DatabaseID, ids []contracts.ExecutionID) (map[contracts.ExecutionID]bool, error) {
+	if len(ids) == 0 {
+		return map[contracts.ExecutionID]bool{}, nil
+	}
+	values := make([]string, 0, len(ids))
+	for _, id := range ids {
+		values = append(values, string(id))
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT legacy_execution_id FROM legacy_migration_map
+ WHERE database_id=$1 AND legacy_status='APPLIED' AND legacy_execution_id=ANY($2::text[])`, string(databaseID), values)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	found := make(map[contracts.ExecutionID]bool)
+	for rows.Next() {
+		var id contracts.ExecutionID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		found[id] = true
+	}
+	return found, rows.Err()
+}

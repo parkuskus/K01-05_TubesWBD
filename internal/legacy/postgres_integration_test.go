@@ -144,6 +144,36 @@ func TestPostgresLegacyImportIsDryRunByDefaultAndIdempotent(t *testing.T) {
 	if err := targetDB.QueryRowContext(ctx, `SELECT to_regclass('legacy_sql_must_not_run')::text`).Scan(&accidentalTable); err != nil || accidentalTable.Valid {
 		t.Fatalf("legacy SQL was executed: table=%v err=%v", accidentalTable, err)
 	}
+	var failedStatus, failedError, createdBy, executedBy string
+	var failedAt time.Time
+	if err := platformDB.QueryRowContext(ctx, `SELECT legacy_status,legacy_error_message,legacy_created_by,legacy_executed_by,legacy_executed_at FROM legacy_migration_map WHERE database_id=$1 AND legacy_version=4`, databaseID).Scan(&failedStatus, &failedError, &createdBy, &executedBy, &failedAt); err != nil {
+		t.Fatal(err)
+	}
+	if failedStatus != "FAILED" || failedError != "legacy diagnostic" || createdBy != actorIDText || executedBy != actorIDText || !failedAt.Equal(executed.Add(2*time.Minute)) {
+		t.Fatal("import lost failed source provenance")
+	}
+	var unresolvedDrafts, inventedAttempts int
+	if err := platformDB.QueryRowContext(ctx, `SELECT count(*) FROM migration_definitions WHERE database_id=$1 AND version IN (3,4) AND state='DRAFT' AND attempted_at IS NULL`, databaseID).Scan(&unresolvedDrafts); err != nil || unresolvedDrafts != 2 {
+		t.Fatalf("unresolved M1 rows must remain reviewable drafts: count=%d err=%v", unresolvedDrafts, err)
+	}
+	if err := platformDB.QueryRowContext(ctx, `SELECT count(*) FROM migration_attempt_history`).Scan(&inventedAttempts); err != nil || inventedAttempts != 0 {
+		t.Fatalf("import fabricated %d attempt records: %v", inventedAttempts, err)
+	}
+	snapshot := func(db *sql.DB, table, order string) string {
+		t.Helper()
+		var raw string
+		if err := db.QueryRowContext(ctx, "SELECT COALESCE(jsonb_agg(to_jsonb(r) ORDER BY "+order+"),'[]'::jsonb)::text FROM "+table+" r").Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	// Compare full immutable/source rows, not just counts or new report totals.
+	targetSnapshots := map[string]string{}
+	for _, table := range []string{"migration_history", "migration_history_v2", "execution_commits"} {
+		targetSnapshots[table] = snapshot(targetDB, "if3110_platform."+table, "to_jsonb(r)::text")
+	}
+	mappingSnapshot := snapshot(platformDB, "legacy_migration_map", "legacy_row_id")
+	ledgerSnapshot := snapshot(platformDB, "schema_migrations", "version")
 	second, err := importer.Apply(ctx, databaseIDText, targetDB, actorIDText)
 	if err != nil {
 		t.Fatal(err)
@@ -154,11 +184,25 @@ func TestPostgresLegacyImportIsDryRunByDefaultAndIdempotent(t *testing.T) {
 	if err := targetDB.QueryRowContext(ctx, `SELECT count(*) FROM if3110_platform.migration_history_v2`).Scan(&historyCount); err != nil || historyCount != 2 {
 		t.Fatalf("repeat import changed history count to %d: %v", historyCount, err)
 	}
+	if _, err := importer.Preview(ctx, databaseIDText, targetDB); err != nil {
+		t.Fatal(err)
+	}
+	for table, before := range targetSnapshots {
+		if after := snapshot(targetDB, "if3110_platform."+table, "to_jsonb(r)::text"); after != before {
+			t.Fatalf("repeat import/preview changed %s", table)
+		}
+	}
+	if snapshot(platformDB, "legacy_migration_map", "legacy_row_id") != mappingSnapshot || snapshot(platformDB, "schema_migrations", "version") != ledgerSnapshot {
+		t.Fatal("repeat import changed provenance or applied migration ledger")
+	}
 	if _, err := targetDB.ExecContext(ctx, `UPDATE if3110_platform.migration_history SET error_message='changed after import' WHERE version=4`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := importer.Apply(ctx, databaseIDText, targetDB, actorIDText); err == nil {
-		t.Fatal("Apply() accepted a changed source row after import")
+	if _, err := importer.Apply(ctx, databaseIDText, targetDB, actorIDText); !errors.Is(err, ErrSourceChanged) {
+		t.Fatalf("Apply() after source drift error=%v, want ErrSourceChanged", err)
+	}
+	if snapshot(platformDB, "legacy_migration_map", "legacy_row_id") != mappingSnapshot {
+		t.Fatal("rejected import overwrote original provenance")
 	}
 }
 
