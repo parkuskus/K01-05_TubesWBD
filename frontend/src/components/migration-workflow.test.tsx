@@ -416,6 +416,30 @@ it("checks the request after an ambiguous enqueue and never automatically publis
   expect(fetcher.mock.calls.filter(([, init]) => init.method === "POST")).toHaveLength(1);
 });
 
+it("refetches stale status instead of entering uncertain state when enqueue returns 409 APPROVAL_STALE", async () => {
+  let stale = false;
+  transport((path) => {
+    if (path.endsWith("/enqueue")) {
+      stale = true;
+      return errorResponse(409, "APPROVAL_STALE");
+    }
+    return data({
+      request: {
+        ...operation,
+        status: stale ? "STALE" : "APPROVED",
+      },
+    });
+  });
+  mount(<OperationWorkspace id="req1" />);
+  await userEvent.click(await screen.findByRole("button", { name: "Masukkan ke antrean" }));
+  await userEvent.click(screen.getByRole("button", { name: "Antrekan job" }));
+  expect(
+    await screen.findByText(/Tinjau keadaan terbaru dan ajukan review baru dari migration/i),
+  ).toBeTruthy();
+  expect(screen.getByText(/Review kedaluwarsa/i)).toBeTruthy();
+  expect(screen.queryByText(/Respons antrean belum terkonfirmasi/i)).toBeNull();
+});
+
 it("loads a job from its deep link, updates only committed progress, and stops polling at success", async () => {
   vi.useFakeTimers();
   let current = { ...job };
@@ -962,4 +986,39 @@ it("offers failed Forward with the original revision and a separate replacement 
     expected_head: "E0",
     origin_execution_id: "failed-execution",
   });
+});
+
+it("guides users to edit an existing draft instead of creating a duplicate draft and uses green primary buttons for Forward and Rollback", async () => {
+  transport(() => data({ migrations: [definition] }));
+  mount(<MigrationWorkspace id="1" />);
+  expect((await screen.findByRole("link", { name: "Edit draft v1" })).getAttribute("href")).toBe(
+    "/databases/1/migrations/m1",
+  );
+  cleanup();
+
+  transport(() => data({ migrations: [definition] }));
+  mount(<MigrationEditor id="1" />);
+  expect((await screen.findByRole("link", { name: "Edit draft v1" })).getAttribute("href")).toBe(
+    "/databases/1/migrations/m1",
+  );
+  expect(screen.queryByRole("button", { name: "Simpan draft" })).toBeNull();
+  cleanup();
+
+  head = { execution_id: "E1", migration_id: "m1", version: 1, unresolved_reason: "" };
+  transport(() =>
+    data({ migration: { ...definition, attempted_at: job.created_at, state: "LOCKED" } }),
+  );
+  mount(<MigrationEditor id="1" migrationId="m1" />);
+  const rollbackBtn = await screen.findByRole("button", { name: "Ajukan Rollback untuk review" });
+  expect(rollbackBtn.className).toContain("bg-accent");
+  cleanup();
+
+  head = { execution_id: "E0", migration_id: "", version: 0, unresolved_reason: "" };
+  failedForwardOrigins = { m1: "failed-execution" };
+  transport(() =>
+    data({ migration: { ...definition, attempted_at: job.created_at, state: "LOCKED" } }),
+  );
+  mount(<MigrationEditor id="1" migrationId="m1" />);
+  const forwardBtn = await screen.findByRole("button", { name: "Ajukan Forward untuk review" });
+  expect(forwardBtn.className).toContain("bg-accent");
 });
