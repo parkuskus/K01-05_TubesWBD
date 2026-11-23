@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"if3110.local/db-platform/internal/contracts"
+	"if3110.local/db-platform/internal/telemetry"
 )
 
 var (
@@ -468,6 +469,7 @@ func (e *BatchExecutor) runSingleDownBatchTx(
 		return 0, contracts.JobStatusPartiallyReverted, extractSQLState(err, "COMPENSATE_COMMIT_ERROR"), SanitizeExecutionError(err)
 	}
 
+	telemetry.ObserveBatch(string(env.Claimed.Job.Direction), affected, true)
 	return affected, contracts.JobStatusSuccess, "", ""
 }
 

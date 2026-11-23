@@ -60,6 +60,7 @@ func AcquireTargetSessionLock(ctx context.Context, conn *sql.Conn) (lock *Target
 	ctx, span := telemetry.StartSpan(ctx, "worker.lock.acquire")
 	started := time.Now()
 	defer func() {
+		telemetry.ObserveLock(time.Since(started), lockErr, errors.Is(lockErr, ErrTargetLockBusy))
 		status := "SUCCESS"
 		if lockErr != nil {
 			status = "FAILED"
@@ -239,4 +240,3 @@ func ClearExecutionGate(ctx context.Context, platformDB *sql.DB, databaseID cont
 	}
 	return nil
 }
-

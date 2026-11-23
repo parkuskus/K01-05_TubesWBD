@@ -76,6 +76,15 @@ func run() error {
 		return fmt.Errorf("configure database manager: %w", err)
 	}
 	defer dbManager.Close()
+	stopMetrics, err := telemetry.StartMetrics("teras-data-web", db, dbManager.PoolStats)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = stopMetrics(ctx)
+	}()
 	targetEvidence, err := execution.NewTargetCommitEvidenceReader(dbManager)
 	if err != nil {
 		return fmt.Errorf("configure target commit evidence reader: %w", err)

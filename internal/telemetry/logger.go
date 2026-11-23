@@ -16,14 +16,18 @@ const redacted = "[REDACTED]"
 type MigrationSQLSnapshot string
 
 func NewLogger(output io.Writer) *slog.Logger {
-	return slog.New(&contextHandler{next: slog.NewJSONHandler(output, &slog.HandlerOptions{
+	return slog.New(&contextHandler{next: consoleHandler(output)})
+}
+
+func consoleHandler(output io.Writer) slog.Handler {
+	return slog.NewJSONHandler(output, &slog.HandlerOptions{
 		ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
 			if attr.Key == slog.MessageKey {
 				attr.Key = "event"
 			}
 			return attr
 		},
-	})})
+	})
 }
 
 type contextHandler struct{ next slog.Handler }

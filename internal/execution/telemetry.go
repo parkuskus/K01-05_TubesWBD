@@ -21,6 +21,9 @@ func (w *Worker) completeAttempt(ctx context.Context, input jobs.CompleteAttempt
 	ctx, span := telemetry.StartSpan(ctx, "worker.complete")
 	job, attempt, err := w.cfg.Queue.CompleteAttempt(ctx, input)
 	started, finished := attemptLogTimes(ctx, attempt)
+	if err == nil {
+		telemetry.ObserveAttempt(telemetry.ContextFields(ctx).Direction, string(input.JobStatus), started, false)
+	}
 	outcome := err
 	if outcome == nil && input.JobStatus != contracts.JobStatusSuccess {
 		outcome = errors.New("attempt did not succeed")
@@ -45,6 +48,9 @@ func (w *Worker) scheduleRetry(ctx context.Context, input jobs.ScheduleRetryInpu
 	ctx, span := telemetry.StartSpan(ctx, "worker.retry")
 	job, attempt, err := w.cfg.Queue.ScheduleRetry(ctx, input)
 	started, finished := attemptLogTimes(ctx, attempt)
+	if err == nil {
+		telemetry.ObserveAttempt(telemetry.ContextFields(ctx).Direction, string(job.Status), started, job.Status == contracts.JobStatusRetryWait)
+	}
 	status := contracts.JobStatusFailed
 	if input.AttemptStatus == contracts.AttemptStatusUnknown {
 		status = contracts.JobStatusUnknown
