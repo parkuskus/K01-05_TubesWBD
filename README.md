@@ -10,7 +10,21 @@ Platform pengelolaan koneksi PostgreSQL, viewer schema/data read-only, dan SQL m
 - **PostgreSQL**: database platform menyimpan metadata, sesi dan queue; database target menyimpan data pengguna serta proof/history/checkpoint eksekusi.
 - Password akun memakai bcrypt; password koneksi target dienkripsi AES-256-GCM. Structured JSON logs dan OpenTelemetry console exporter tersedia pada API/worker.
 
-Prasyarat: Go sesuai [`go.mod`](go.mod) (minimum 1.23), Node.js **24+**, npm, PostgreSQL **16+** dan Python 3 untuk guard fixture browser. CI memakai Node 24/PostgreSQL 16; hasil lokal beserta batasnya tercatat dalam [audit terbaru](peluru/09-audit-main-2026-11-12.md).
+Prasyarat: Go sesuai [`go.mod`](go.mod) (minimum 1.23), Node.js **24+**, npm, PostgreSQL **16+** dan Python 3 untuk guard fixture browser (atau Docker Desktop untuk menjalankan seluruh stack dengan satu perintah `docker compose up --build -d`).
+
+## Menjalankan dengan Docker Compose (1 Perintah)
+
+Pastikan Docker Desktop aktif, lalu jalankan dari root repository:
+
+```bash
+docker compose up --build -d
+```
+
+Buka **http://localhost:3000/login** (akun administrator awal: `admin` / `admin12345`). Container PostgreSQL 16 otomatis menyiapkan database platform (`platform_demo`), database target demo (`target_demo_a`, `target_demo_b`, `target_demo_m1`), serta role `platform_app` (`demo_app_password_2026`) dan `platform_readonly` (`demo_ro_password_2026`). Untuk melihat log JSON & span OpenTelemetry dari API dan worker:
+
+```bash
+docker compose logs -f web worker
+```
 
 ## Menjalankan development
 
@@ -178,11 +192,9 @@ go run ./cmd/import-m1 --database-id 12 --actor-id 1 --apply
 
 Import default dry-run, idempotent dan tidak menjalankan ulang SQL M1. APPLIED menjadi baseline immutable dengan execution ID deterministik; DRAFT/FAILED menjadi draft dengan provenance. Tabel M1 dipertahankan. Inisialisasi telemetry importer masih perlu diintegrasikan dari branch owner; jangan menganggap semua CLI sudah memiliki konfigurasi logging/tracing yang sama.
 
-## Struktur dan status
+## Struktur dan kontributor
 
-Source utama: `internal/{api,auth,platform,database,definition,approval,jobs,execution,legacy,telemetry,web}`, `cmd/`, `db/migrations/`, `frontend/`, `scripts/`. Template `internal/{ui,platformui,migration}` dan CSS `web/static/` dipertahankan untuk kompatibilitas; folder `internal/app` dan `internal/platformdb` tidak ada.
-
-[Audit main terbaru dan backlog per owner](peluru/09-audit-main-2026-11-12.md), [context tahap selanjutnya](peluru/AGENT_CONTEXT.md), serta [runbook runtime/demo](docs/milestone-2/runtime-and-demo.md) memisahkan implementasi, pengujian otomatis, bukti browser dan pekerjaan tersisa. Forward batch masih salah mencatat arah history; bukti browser F10 dan PERF-01 akhir belum lengkap. Bonus CodeQL, k6 dan observability terpusat belum dinyatakan selesai.
+Source utama: `internal/{api,auth,platform,database,definition,approval,jobs,execution,legacy,telemetry,web}`, `cmd/`, `db/migrations/`, `frontend/`, `observability/`, `scripts/`. Template `internal/{ui,platformui,migration}` dan CSS `web/static/` dipertahankan untuk kompatibilitas.
 
 | Kontributor | NIM |
 | --- | --- |
