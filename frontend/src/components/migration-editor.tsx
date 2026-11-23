@@ -60,12 +60,21 @@ function NewEditor({ id }: { id: string }) {
     enabled: fromDiff,
     staleTime: 0,
   });
+  const existingList = useQuery({
+    queryKey: ["migrations", id],
+    queryFn: ({ signal }) => migrationApi(api).list(id, signal),
+    staleTime: 0,
+  });
+  const existingPending = existingList.data?.migrations?.find(
+    (item) => item.state === "DRAFT" || item.state === "IN_REVIEW",
+  );
   if (fromDiff && diff.isPending) return <LoadingState />;
   if (fromDiff && diff.isError) return <ResourceError error={diff.error} retry={diff.refetch} />;
   return (
     <EditorForm
       key={`${reference}/${target}`}
       id={id}
+      existingPending={existingPending}
       initialSQL={diff.data?.sql}
       initialTitle={fromDiff ? `Sync ${target} with ${reference}` : undefined}
     />
@@ -104,12 +113,14 @@ function EditorForm({
   id,
   definition,
   canEdit = true,
+  existingPending,
   initialSQL,
   initialTitle,
 }: {
   id: string;
   definition?: MigrationDefinition;
   canEdit?: boolean;
+  existingPending?: MigrationDefinition;
   initialSQL?: string;
   initialTitle?: string;
 }) {
@@ -126,8 +137,11 @@ function EditorForm({
   const [fields, setFields] = useState<Record<string, string>>({});
   const [report, setReport] = useState<ValidationReport | null>(null);
   const [conflict, setConflict] = useState(false);
+  const blockedByPending = !definition && !!existingPending;
   const editable =
-    canEdit && (!definition || (!definition.ever_executed && definition.state === "DRAFT"));
+    canEdit &&
+    !blockedByPending &&
+    (!definition || (!definition.ever_executed && definition.state === "DRAFT"));
   const history = useQuery({
     queryKey: ["migration-head", id],
     queryFn: ({ signal }) => migrations.history(id, false, "", signal),
@@ -189,6 +203,23 @@ function EditorForm({
           </Badge>
         </p>
       )}
+      {!definition && existingPending && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-md bg-warning-surface p-4 text-sm leading-6 text-warning"
+        >
+          <p className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+            {existingPending.state === "DRAFT"
+              ? `Sudah ada draft yang belum dieksekusi: v${existingPending.version} · ${existingPending.title}. Jangan membuat versi baru di atas draft tersebut; edit langsung draft v${existingPending.version} (judul, SQL, dan mode dapat diubah melalui Simpan draft) agar urutan versi tetap rapat tanpa lubang versi.`
+              : `Pengajuan v${existingPending.version} · ${existingPending.title} masih dalam review (IN_REVIEW). Tunggu hingga proses review selesai atau kembali ke Draft sebelum membuat draft versi baru.`}
+          </p>
+          <Link href={`${base}/${resourceID(existingPending.id)}`} className={buttonStyles()}>
+            {existingPending.state === "DRAFT"
+              ? `Edit draft v${existingPending.version}`
+              : `Lihat v${existingPending.version}`}
+          </Link>
+        </div>
+      )}
       {definition?.ever_executed && (
         <p className="rounded-md bg-warning-surface p-4 text-sm leading-6 text-warning">
           Migration ini pernah dieksekusi. Perbaikan SQL harus dibuat sebagai migration baru.
@@ -206,7 +237,7 @@ function EditorForm({
       )}
       {!editable && definition ? (
         <PlanDetails plan={definition} />
-      ) : (
+      ) : !blockedByPending ? (
         <form
           ref={form}
           className="min-w-0 space-y-5"
@@ -404,7 +435,7 @@ function EditorForm({
             </Button>
           )}
         </form>
-      )}
+      ) : null}
       {conflict && (
         <ActionButton
           action={async () => {
@@ -498,11 +529,7 @@ function EditorForm({
                     key={direction}
                     title={`Ajukan ${directionLabels[direction]}`}
                     description={`Ajukan v${definition.version}, revisi ${definition.revision_id}, mode ${definition.mode}. Posisi aktif yang ditinjau: ${head?.execution_id || "awal"}. ${correctiveOrigin && direction === "APPLY" ? `Migration perbaikan ini terikat execution ${correctiveOrigin}; pastikan SQL sesuai kondisi data yang tersisa. ` : ""}Server memvalidasi SQL asli dan seluruh leader harus meninjau sebelum dapat masuk antrean.`}
-                    trigger={
-                      <Button variant="secondary">
-                        Ajukan {directionLabels[direction]} untuk review
-                      </Button>
-                    }
+                    trigger={<Button>Ajukan {directionLabels[direction]} untuk review</Button>}
                     submitLabel="Ajukan review"
                     onSubmit={async () => {
                       const request = await migrations.requestOperation(id, {

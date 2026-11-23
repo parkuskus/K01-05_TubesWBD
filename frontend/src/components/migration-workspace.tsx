@@ -27,6 +27,9 @@ function MigrationList({ id, canCreate }: { id: string; canCreate: boolean }) {
     staleTime: 0,
   });
   const base = `/databases/${resourceID(id)}/migrations`;
+  const pendingMigration = migrations.data?.migrations.find(
+    (item) => item.state === "DRAFT" || item.state === "IN_REVIEW",
+  );
   return (
     <div className="min-w-0 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -37,11 +40,31 @@ function MigrationList({ id, canCreate }: { id: string; canCreate: boolean }) {
           </p>
         </div>
         {canCreate && (
-          <Link href={`${base}/new`} className={buttonStyles()}>
+          <Link
+            href={`${base}/new`}
+            className={buttonStyles({ variant: pendingMigration ? "secondary" : "primary" })}
+          >
             Buat migration
           </Link>
         )}
       </div>
+      {canCreate && pendingMigration && (
+        <div
+          role="note"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-line bg-warning-surface p-4 text-sm leading-6 text-warning"
+        >
+          <p className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+            {pendingMigration.state === "DRAFT"
+              ? `Masih ada draft yang belum dieksekusi (v${pendingMigration.version} · ${pendingMigration.title}). Edit langsung draft tersebut (judul dan SQL dapat diubah lewat Simpan draft) agar tidak ada lubang versi yang menahan migrasi berikutnya.`
+              : `Pengajuan v${pendingMigration.version} · ${pendingMigration.title} masih dalam review. Tunggu proses review selesai atau kembali ke Draft sebelum membuat versi baru.`}
+          </p>
+          <Link href={`${base}/${resourceID(pendingMigration.id)}`} className={buttonStyles()}>
+            {pendingMigration.state === "DRAFT"
+              ? `Edit draft v${pendingMigration.version}`
+              : `Lihat v${pendingMigration.version}`}
+          </Link>
+        </div>
+      )}
       {migrations.isPending ? (
         <LoadingState />
       ) : migrations.isError ? (

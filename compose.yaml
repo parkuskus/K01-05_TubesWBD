@@ -1,0 +1,141 @@
+name: teras-data-local
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DEMO_PG_SUPERUSER_PASSWORD:-postgres_demo_2026}
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:${DEMO_WEB_PORT:-3000}:3000"
+      - "127.0.0.1:${DEMO_API_PORT:-8080}:8080"
+      - "127.0.0.1:${DEMO_PG_PORT:-55432}:5432"
+    extra_hosts:
+      - "postgres:127.0.0.1"
+    volumes:
+      - teras_pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init-demo.sql:/docker-entrypoint-initdb.d/01-init-demo.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U postgres -d platform_demo"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    network_mode: "service:postgres"
+    restart: on-failure
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_ENV: development
+      PORT: "8080"
+      SECURE_COOKIES: "false"
+      PLATFORM_DATABASE_URL: postgres://platform_app:demo_app_password_2026@127.0.0.1:5432/platform_demo?sslmode=disable
+      CSRF_AUTH_KEY: ${DEMO_CSRF_AUTH_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      DATABASE_CREDENTIAL_KEY: ${DEMO_DATABASE_CREDENTIAL_KEY:-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210}
+      INITIAL_ADMIN_USERNAME: ${DEMO_ADMIN_USERNAME:-admin}
+      INITIAL_ADMIN_PASSWORD: ${DEMO_ADMIN_PASSWORD:-admin12345}
+      WORKER_POLL_INTERVAL: 250ms
+    command: ["/usr/local/bin/web"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/v1/csrf >/dev/null 2>&1 || exit 1"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    network_mode: "service:postgres"
+    restart: on-failure
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      APP_ENV: development
+      PORT: "8080"
+      SECURE_COOKIES: "false"
+      PLATFORM_DATABASE_URL: postgres://platform_app:demo_app_password_2026@127.0.0.1:5432/platform_demo?sslmode=disable
+      CSRF_AUTH_KEY: ${DEMO_CSRF_AUTH_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      DATABASE_CREDENTIAL_KEY: ${DEMO_DATABASE_CREDENTIAL_KEY:-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210}
+      WORKER_POLL_INTERVAL: 250ms
+    command: ["/usr/local/bin/worker"]
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        GO_API_ORIGIN: http://127.0.0.1:8080
+    network_mode: "service:postgres"
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      GO_API_ORIGIN: http://127.0.0.1:8080
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
+
+  bootstrap:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    network_mode: "service:postgres"
+    restart: "no"
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      DEMO_API_BASE_URL: http://127.0.0.1:8080
+      DEMO_FRONTEND_ORIGIN: http://localhost:3000
+      DEMO_ADMIN_USERNAME: ${DEMO_ADMIN_USERNAME:-admin}
+      DEMO_ADMIN_PASSWORD: ${DEMO_ADMIN_PASSWORD:-admin12345}
+      DEMO_TARGET_USER: platform_app
+      DEMO_TARGET_PASSWORD: demo_app_password_2026
+      DEMO_SEED_CUSTOM_DBS: ${DEMO_SEED_CUSTOM_DBS:-true}
+    volumes:
+      - ./docker/demo-bootstrap.py:/app/demo-bootstrap.py:ro
+    entrypoint: ["python3", "/app/demo-bootstrap.py"]
+
+  # Optional 1-command demo fixture seeder:
+  # Run via: docker compose --profile seed run --rm seed-demo
+  seed-demo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["seed"]
+    network_mode: "service:postgres"
+    depends_on:
+      frontend:
+        condition: service_started
+    environment:
+      F10_ADMIN_USER: ${DEMO_ADMIN_USERNAME:-admin}
+      F10_ADMIN_PASSWORD: ${DEMO_ADMIN_PASSWORD:-admin12345}
+      F10_USER_PASSWORD: ${DEMO_USER_PASSWORD:-password123}
+      F10_TARGET_USER: platform_app
+      F10_TARGET_PASSWORD: demo_app_password_2026
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        for _ in $$(seq 1 30); do
+          if wget -qO- http://127.0.0.1:3000/api/v1/csrf >/dev/null 2>&1; then
+            break
+          fi
+          sleep 1
+        done
+        python3 /app/scripts/seed-browser-fixture.py --origin http://127.0.0.1:3000 --target-port 5432 --target-database f10_target_test --failure-database f10_failure_test --extra-history 55 --output /tmp/fixture.json --confirm-disposable
+        python3 /app/scripts/seed-recovery-fixture.py --origin http://127.0.0.1:3000 --target-port 5432 --output /tmp/recovery.json --confirm-disposable
+        python3 /app/scripts/seed-forward-fixture.py --origin http://127.0.0.1:3000 --target-port 5432 --output /tmp/forward.json --confirm-disposable
+        echo "DEMO_FIXTURES_READY"
+
+volumes:
+  teras_pgdata:

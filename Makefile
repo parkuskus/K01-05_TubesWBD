@@ -1,4 +1,4 @@
-.PHONY: generate migrate run worker seed-bench test test-unit test-integration test-scripts setup-test-dbs frontend-install frontend-dev frontend-build frontend-start frontend-check frontend-acceptance observability-up observability-down
+.PHONY: generate migrate run worker seed-bench test test-unit test-integration test-scripts setup-test-dbs frontend-install frontend-dev frontend-build frontend-start frontend-check frontend-acceptance observability-up observability-down docker-up docker-down docker-reset docker-logs
 
 generate:
 	go run github.com/a-h/templ/cmd/templ@v0.3.960 generate
@@ -61,3 +61,17 @@ observability-up:
 
 observability-down:
 	OBS_GRAFANA_PASSWORD=unused docker compose --env-file /dev/null -f observability/compose.yaml down
+
+# One-command local web application stack (PostgreSQL 16 + Go API + Go Worker + Next.js SPA on :3000)
+docker-up:
+	docker compose --env-file /dev/null -f compose.yaml up --build -d
+
+docker-down:
+	docker compose --env-file /dev/null -f compose.yaml down
+
+docker-reset:
+	docker compose --env-file /dev/null -f compose.yaml down -v
+	docker compose --env-file /dev/null -f compose.yaml up --build -d
+
+docker-logs:
+	docker compose --env-file /dev/null -f compose.yaml logs -f web worker

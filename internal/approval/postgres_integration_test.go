@@ -863,3 +863,72 @@ func TestPostgresFailedForwardRequiresFreshApprovalAndTerminalOrigin(t *testing.
 		t.Fatalf("claimed retry blocked itself: %v", err)
 	}
 }
+
+func TestPostgresStaleApprovedPlanResetsDraftForResubmission(t *testing.T) {
+	f := newApprovalFixture(t)
+	ctx := context.Background()
+	f.grant(t, f.groups[0], f.users[0], f.users[1], contracts.AccessViewEdit)
+	f.grant(t, f.groups[1], f.users[2], f.users[2], contracts.AccessViewOnly)
+	d := f.createDefinition(t)
+	request, err := f.service.Submit(ctx, f.users[0], f.databaseID, d.ID, d.Revision, contracts.DirectionApply, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err = f.service.Approve(ctx, f.users[1], request.ID, d.Revision, request.Round, f.groups[0], request.Checksum)
+	if err != nil || request.Status != "PENDING_REVIEW" {
+		t.Fatalf("first approve before policy drift = %+v %v", request, err)
+	}
+	request, err = f.service.Approve(ctx, f.users[2], request.ID, d.Revision, request.Round, f.groups[1], request.Checksum)
+	if err != nil || request.Status != "APPROVED" {
+		t.Fatalf("second approve before policy drift = %+v %v", request, err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE group_database_access SET level=$3 WHERE group_id=$1 AND database_id=$2`, f.groups[1], f.databaseID, contracts.AccessViewEdit); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.Plan(ctx, f.users[0], request.ID, approvalEvidence{}, "stale-approved-plan"); !errors.Is(err, approval.ErrStale) {
+		t.Fatalf("plan after policy change = %v, want ErrStale", err)
+	}
+	gotReq, err := f.service.Get(ctx, f.users[0], f.databaseID, request.ID)
+	if err != nil || gotReq.Status != "STALE" {
+		t.Fatalf("approved request after stale plan = %+v %v, want STALE", gotReq, err)
+	}
+	gotDef, err := f.definitions.Get(ctx, f.users[0], f.databaseID, d.ID)
+	if err != nil || gotDef.State != "DRAFT" {
+		t.Fatalf("definition after stale plan = %+v %v, want DRAFT", gotDef, err)
+	}
+	retry, err := f.service.Submit(ctx, f.users[0], f.databaseID, d.ID, d.Revision, contracts.DirectionApply, "")
+	if err != nil || retry.Round != 2 || retry.Status != "PENDING_REVIEW" {
+		t.Fatalf("resubmit after stale approved plan = %+v %v", retry, err)
+	}
+}
+
+func TestPostgresHeadMovedPlanMismatchResetsDraftForResubmission(t *testing.T) {
+	f := newApprovalFixture(t)
+	ctx := context.Background()
+	f.grant(t, f.groups[0], f.users[0], f.users[1], contracts.AccessViewEdit)
+	d := f.createDefinition(t)
+	request, err := f.service.Submit(ctx, f.users[0], f.databaseID, d.ID, d.Revision, contracts.DirectionApply, "exec-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err = f.service.Approve(ctx, f.users[1], request.ID, d.Revision, request.Round, f.groups[0], request.Checksum)
+	if err != nil || request.Status != "APPROVED" {
+		t.Fatalf("approve before head movement = %+v %v", request, err)
+	}
+	movedHead := contracts.ActiveHeadState{ExecutionID: "exec-new", Version: 1}
+	if _, err := f.service.Plan(ctx, f.users[0], request.ID, approvalEvidence{head: movedHead}, "plan-after-head-move"); !errors.Is(err, contracts.ErrHeadMismatch) {
+		t.Fatalf("plan after head move = %v, want ErrHeadMismatch", err)
+	}
+	gotReq, err := f.service.Get(ctx, f.users[0], f.databaseID, request.ID)
+	if err != nil || gotReq.Status != "STALE" {
+		t.Fatalf("request after head mismatch = %+v %v, want STALE", gotReq, err)
+	}
+	gotDef, err := f.definitions.Get(ctx, f.users[0], f.databaseID, d.ID)
+	if err != nil || gotDef.State != "DRAFT" {
+		t.Fatalf("definition after head mismatch = %+v %v, want DRAFT", gotDef, err)
+	}
+	retry, err := f.service.Submit(ctx, f.users[0], f.databaseID, d.ID, d.Revision, contracts.DirectionApply, "exec-new")
+	if err != nil || retry.Round != 2 || retry.ExpectedHead != "exec-new" {
+		t.Fatalf("resubmit with new expected head = %+v %v", retry, err)
+	}
+}
