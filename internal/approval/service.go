@@ -399,11 +399,8 @@ func (s *Service) Approve(ctx context.Context, actor contracts.UserID, requestID
 		stale = true
 	}
 	if stale {
-		if _, err := tx.ExecContext(ctx, `UPDATE operation_requests SET status='STALE',updated_at=NOW() WHERE id=$1`, request); err != nil {
-			return Request{}, approvalError(err)
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE migration_definitions SET state='DRAFT',updated_at=NOW() WHERE id=$1 AND state='IN_REVIEW'`, item.MigrationID); err != nil {
-			return Request{}, approvalError(err)
+		if err := s.markStaleTx(ctx, tx, request, mustID(string(item.MigrationID))); err != nil {
+			return Request{}, err
 		}
 		if err := tx.Commit(); err != nil {
 			return Request{}, approvalError(err)
@@ -478,7 +475,12 @@ func (s *Service) Plan(ctx context.Context, actor contracts.UserID, requestID co
 	if err := s.authorizer.RequireDatabaseAccess(ctx, actor, request.DatabaseID, contracts.ActionCreateMigration); err != nil {
 		return contracts.ExecutionPlan{}, err
 	}
-	if err := s.checkLiveSnapshot(ctx, request); err != nil {
+	if drifted, err := s.checkLiveSnapshotStatus(ctx, request); err != nil {
+		if drifted {
+			if markErr := s.markStaleIfActive(ctx, request); markErr != nil {
+				return contracts.ExecutionPlan{}, markErr
+			}
+		}
 		return contracts.ExecutionPlan{}, err
 	}
 	head, err := evidence.ActiveHead(ctx, request.DatabaseID)
@@ -503,7 +505,19 @@ func (s *Service) Plan(ctx context.Context, actor contracts.UserID, requestID co
 		}
 		request.AllowedAfterFailedGap = allowed
 	}
-	return BuildExecutionPlan(request, history, head, executionID)
+	plan, err := BuildExecutionPlan(request, history, head, executionID)
+	if err != nil {
+		// Once the target active head moves past the snapshot this review was bound to,
+		// the request can never be queued; expire it and return any unattempted draft to DRAFT
+		// so the proposer can submit a fresh review bound to the new active head.
+		if errors.Is(err, contracts.ErrHeadMismatch) && head.ExecutionID != request.ExpectedHead {
+			if markErr := s.markStaleIfActive(ctx, request); markErr != nil {
+				return contracts.ExecutionPlan{}, markErr
+			}
+		}
+		return contracts.ExecutionPlan{}, err
+	}
+	return plan, nil
 }
 
 // A locked definition alone is not a failed execution. Each skipped version
@@ -628,10 +642,40 @@ func (s *Service) Revalidate(ctx context.Context, plan contracts.ExecutionPlan, 
 	return nil
 }
 
-func (s *Service) checkLiveSnapshot(ctx context.Context, request Request) error {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+func (s *Service) markStaleTx(ctx context.Context, tx *sql.Tx, requestID, migrationID int64) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE operation_requests SET status='STALE',updated_at=NOW() WHERE id=$1 AND status IN ('PENDING_REVIEW','APPROVED')`, requestID); err != nil {
+		return approvalError(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE migration_definitions SET state='DRAFT',updated_at=NOW() WHERE id=$1 AND state='IN_REVIEW' AND attempted_at IS NULL`, migrationID); err != nil {
+		return approvalError(err)
+	}
+	return nil
+}
+
+func (s *Service) markStaleIfActive(ctx context.Context, request Request) error {
+	if request.Status != "PENDING_REVIEW" && request.Status != "APPROVED" {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return approvalError(err)
+	}
+	defer tx.Rollback()
+	if err := s.markStaleTx(ctx, tx, mustID(string(request.ID)), mustID(string(request.MigrationID))); err != nil {
+		return err
+	}
+	return approvalError(tx.Commit())
+}
+
+func (s *Service) checkLiveSnapshot(ctx context.Context, request Request) error {
+	_, err := s.checkLiveSnapshotStatus(ctx, request)
+	return err
+}
+
+func (s *Service) checkLiveSnapshotStatus(ctx context.Context, request Request) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return false, approvalError(err)
 	}
 	defer tx.Rollback()
 	var policy, connection int64
@@ -646,31 +690,32 @@ func (s *Service) checkLiveSnapshot(ctx context.Context, request Request) error 
 		err = tx.QueryRowContext(ctx, `SELECT d.state,d.current_revision,r.checksum FROM migration_definitions d JOIN migration_revisions r ON r.migration_id=d.id AND r.revision=d.current_revision WHERE d.database_id=$1 AND d.id=$2 FOR SHARE OF d`, request.DatabaseID, request.MigrationID).Scan(&status, &revision, &checksum)
 	}
 	if err != nil {
-		return approvalError(err)
+		return false, approvalError(err)
 	}
 	if policy != request.PolicyVersion || connection != request.ConnectionRevision || revision != request.Revision || checksum != request.RevisionChecksum || status != "IN_REVIEW" && status != "LOCKED" {
-		return contracts.ErrStaleApproval
+		return true, contracts.ErrStaleApproval
 	}
 	requirements := make([]requirementSnapshot, 0, len(request.Requirements))
 	for _, item := range request.Requirements {
 		groupID, groupErr := idValue(string(item.GroupID))
 		leaderID, leaderErr := idValue(string(item.LeaderUserID))
 		if groupErr != nil || leaderErr != nil {
-			return contracts.ErrStaleApproval
+			return true, contracts.ErrStaleApproval
 		}
 		requirements = append(requirements, requirementSnapshot{group: groupID, leader: sql.NullInt64{Int64: leaderID, Valid: true}, level: int(item.GrantLevel)})
 	}
 	if checksumRequest(mustID(string(request.ID)), mustID(string(request.MigrationID)), request.Revision, request.Direction, string(request.ExpectedHead), string(request.OriginExecutionID), request.ConnectionRevision, request.PolicyVersion, request.RevisionChecksum, request.Round, requirements) != request.Checksum {
-		return contracts.ErrStaleApproval
+		return true, contracts.ErrStaleApproval
 	}
 	var missing int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM approval_requirements r JOIN operation_requests o ON o.id=r.request_id LEFT JOIN approval_votes v ON v.request_id=r.request_id AND v.review_round=o.review_round AND v.group_id=r.group_id WHERE r.request_id=$1 AND (v.actor_id IS NULL OR v.actor_id<>r.leader_user_id OR v.decision<>'APPROVE' OR v.migration_revision<>o.revision OR v.checksum<>o.checksum)`, request.ID).Scan(&missing); err != nil {
-		return approvalError(err)
+		return false, approvalError(err)
 	}
 	if missing != 0 {
-		return contracts.ErrStaleApproval
+		// Pending review without snapshot drift is waiting for leader votes, not stale.
+		return request.Status != "PENDING_REVIEW", contracts.ErrStaleApproval
 	}
-	return approvalError(tx.Commit())
+	return false, approvalError(tx.Commit())
 }
 
 // RevalidateAtBatchBoundary checks live platform policy, database connection revision,
