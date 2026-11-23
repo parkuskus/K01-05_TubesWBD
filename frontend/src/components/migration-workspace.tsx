@@ -58,10 +58,7 @@ function MigrationList({ id, canCreate }: { id: string; canCreate: boolean }) {
               ? `Masih ada draft yang belum dieksekusi (v${pendingMigration.version} · ${pendingMigration.title}). Edit langsung draft tersebut (judul dan SQL dapat diubah lewat Simpan draft) agar tidak ada lubang versi yang menahan migrasi berikutnya.`
               : `Pengajuan v${pendingMigration.version} · ${pendingMigration.title} masih dalam review. Tunggu proses review selesai atau kembali ke Draft sebelum membuat versi baru.`}
           </p>
-          <Link
-            href={`${base}/${resourceID(pendingMigration.id)}`}
-            className={buttonStyles()}
-          >
+          <Link href={`${base}/${resourceID(pendingMigration.id)}`} className={buttonStyles()}>
             {pendingMigration.state === "DRAFT"
               ? `Edit draft v${pendingMigration.version}`
               : `Lihat v${pendingMigration.version}`}

@@ -192,7 +192,11 @@ export function OperationWorkspace({ id }: { id: string }) {
                     throw new ApiError("Respons job tidak valid.", 200, "INVALID_RESPONSE");
                   router.push(`/jobs/${resourceID(job.job_id)}`);
                 } catch (failure) {
-                  if (failure instanceof ApiError && failure.status >= 400 && failure.status < 500) {
+                  if (
+                    failure instanceof ApiError &&
+                    failure.status >= 400 &&
+                    failure.status < 500
+                  ) {
                     if (failure.status === 409) {
                       void request.refetch();
                     }

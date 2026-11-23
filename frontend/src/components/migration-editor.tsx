@@ -529,11 +529,7 @@ function EditorForm({
                     key={direction}
                     title={`Ajukan ${directionLabels[direction]}`}
                     description={`Ajukan v${definition.version}, revisi ${definition.revision_id}, mode ${definition.mode}. Posisi aktif yang ditinjau: ${head?.execution_id || "awal"}. ${correctiveOrigin && direction === "APPLY" ? `Migration perbaikan ini terikat execution ${correctiveOrigin}; pastikan SQL sesuai kondisi data yang tersisa. ` : ""}Server memvalidasi SQL asli dan seluruh leader harus meninjau sebelum dapat masuk antrean.`}
-                    trigger={
-                      <Button>
-                        Ajukan {directionLabels[direction]} untuk review
-                      </Button>
-                    }
+                    trigger={<Button>Ajukan {directionLabels[direction]} untuk review</Button>}
                     submitLabel="Ajukan review"
                     onSubmit={async () => {
                       const request = await migrations.requestOperation(id, {
