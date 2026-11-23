@@ -75,6 +75,15 @@ func run() error {
 		_ = dbManager.Close()
 	}()
 	dbManager.SetExecutorTimeout(cfg.TargetExecutionTimeout)
+	stopMetrics, err := telemetry.StartMetrics("teras-data-worker", db, dbManager.PoolStats)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = stopMetrics(ctx)
+	}()
 
 	jobStore := jobs.NewPostgresJobStore(db).WithDefaultMaxRetries(cfg.JobMaxRetries)
 	definitions, err := definition.NewService(db, platformService)

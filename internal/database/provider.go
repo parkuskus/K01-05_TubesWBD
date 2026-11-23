@@ -23,6 +23,20 @@ type cachedPool struct {
 	revision int64
 }
 
+// PoolStats is a best-effort snapshot for local monitoring. It never opens a
+// target or waits behind credential rotation/pool creation; labels omit IDs.
+func (m *Manager) PoolStats() []sql.DBStats {
+	if !m.mu.TryLock() {
+		return nil
+	}
+	defer m.mu.Unlock()
+	stats := make([]sql.DBStats, 0, len(m.pools))
+	for _, pool := range m.pools {
+		stats = append(stats, pool.db.Stats())
+	}
+	return stats
+}
+
 type executorSettings struct {
 	timeout time.Duration
 	openDB  func(Connection, string, time.Duration) (*sql.DB, error)

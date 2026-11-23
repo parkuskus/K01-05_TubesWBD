@@ -240,6 +240,7 @@ func (w *Worker) ProcessOnce(ctx context.Context, slotWorkerID string) (processe
 		return false, err
 	}
 	ctx = telemetry.Extract(ctx, claimed.Job.TraceCarrier)
+	telemetry.ObserveQueueWait(string(claimed.Job.Direction), claimed.Job.AvailableAt)
 	historyExecutionID := claimed.Job.ExecutionID
 	if claimed.Job.Direction == contracts.DirectionResume && claimed.Job.Plan.OriginExecutionID != "" {
 		historyExecutionID = claimed.Job.Plan.OriginExecutionID

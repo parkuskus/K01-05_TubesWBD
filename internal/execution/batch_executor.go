@@ -13,6 +13,7 @@ import (
 
 	"if3110.local/db-platform/internal/contracts"
 	"if3110.local/db-platform/internal/jobs"
+	"if3110.local/db-platform/internal/telemetry"
 )
 
 var ErrInvalidBatchUpdateSQL = errors.New("batch migration SQL must be a single schema-qualified UPDATE matching the batch table")
@@ -649,6 +650,7 @@ func (e *BatchExecutor) runSingleUpBatchTx(
 		return 0, contracts.JobStatusPartial, extractSQLState(err, "BATCH_COMMIT_ERROR"), SanitizeExecutionError(err)
 	}
 
+	telemetry.ObserveBatch(string(env.Claimed.Job.Direction), affected, true)
 	return affected, contracts.JobStatusSuccess, "", ""
 }
 

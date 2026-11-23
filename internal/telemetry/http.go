@@ -32,6 +32,7 @@ func HTTP(next http.Handler) http.Handler {
 				status = http.StatusInternalServerError
 			}
 			span.SetAttributes(attribute.Int("http.response.status_code", status))
+			ObserveHTTP(r.Method, status, time.Since(started))
 			level := slog.LevelInfo
 			if status >= 500 {
 				level = slog.LevelError
