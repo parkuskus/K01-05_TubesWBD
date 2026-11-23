@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 5s
+  scrape_timeout: 3s
+
+scrape_configs:
+  - job_name: teras-web
+    static_configs:
+      - targets: [host.docker.internal:9464]
+  - job_name: teras-worker
+    static_configs:
+      - targets: [host.docker.internal:9465]

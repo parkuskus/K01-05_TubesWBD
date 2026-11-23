@@ -1,0 +1,26 @@
+name: teras-observability
+
+services:
+  lgtm:
+    image: grafana/otel-lgtm:0.41.1
+    ports:
+      - "127.0.0.1:${OBS_GRAFANA_PORT:-3300}:3000"
+      - "127.0.0.1:${OBS_OTLP_PORT:-4318}:4318"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${OBS_GRAFANA_PASSWORD:?Set a local Grafana password}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_PATHS_PROVISIONING: /etc/grafana/provisioning
+    volumes:
+      - ./collector.yaml:/otel-lgtm/otelcol-config.yaml:ro
+      - ./prometheus.yaml:/otel-lgtm/prometheus.yaml:ro
+      - ./provisioning/datasources.yaml:/etc/grafana/provisioning/datasources/teras.yaml:ro
+      - ./provisioning/dashboards.yaml:/etc/grafana/provisioning/dashboards/teras.yaml:ro
+      - ./dashboards:/etc/grafana/dashboards:ro
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # Telemetry stays in this disposable container. No Docker socket, app .env,
+    # database credentials, or personal directories are mounted.

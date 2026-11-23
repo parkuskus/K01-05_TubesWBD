@@ -1,4 +1,4 @@
-.PHONY: generate migrate run worker seed-bench test test-unit test-integration test-scripts setup-test-dbs frontend-install frontend-dev frontend-build frontend-start frontend-check frontend-acceptance
+.PHONY: generate migrate run worker seed-bench test test-unit test-integration test-scripts setup-test-dbs frontend-install frontend-dev frontend-build frontend-start frontend-check frontend-acceptance observability-up observability-down
 
 generate:
 	go run github.com/a-h/templ/cmd/templ@v0.3.960 generate
@@ -53,3 +53,11 @@ frontend-check:
 	npm --prefix frontend test
 	npm --prefix frontend run build
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_browser_fixture.py'
+
+# Optional Docker Desktop local stack; requires OBS_GRAFANA_PASSWORD in the
+# process environment. Do not let Compose read the application's private .env.
+observability-up:
+	docker compose --env-file /dev/null -f observability/compose.yaml up -d
+
+observability-down:
+	OBS_GRAFANA_PASSWORD=unused docker compose --env-file /dev/null -f observability/compose.yaml down
